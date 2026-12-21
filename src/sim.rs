@@ -58,11 +58,15 @@ struct Real {
     locks_loose: bool,
 }
 
-/// Turn lost when a screw changes direction (realistic mode).
-pub const BACKLASH_TURNS: f32 = 0.03;
+/// Default turn lost when a screw changes direction (realistic mode; the
+/// "backlash" control changes it).
+pub const BACKLASH_TURNS: f32 = 0.01;
 /// Realistic screws move the (smaller) image about as many pixels per turn
 /// as the plain simulator's.
 const REAL_GAIN: f32 = 3.0;
+/// Exposure the realistic picture starts with: bright parts near 150-230 of
+/// 255, faint rings still visible.
+const REAL_EXPOSURE_MS: f32 = 11.0;
 
 const W: usize = 1280;
 const H: usize = 960;
@@ -124,6 +128,11 @@ impl Simulator {
             {
                 let mut c = ControlSpec::new("vanes", "Sim: spider vane visibility", 0.0, 1.0, 0.5);
                 c.decimals = 2;
+                c
+            },
+            {
+                let mut c = ControlSpec::new("backlash", "Sim: screw backlash (turns)", 0.0, 0.1, BACKLASH_TURNS as f64);
+                c.decimals = 3;
                 c
             },
         ];
@@ -190,6 +199,7 @@ impl Simulator {
     /// Turn a simulated screw: `turns` (+ = clockwise from that mirror's end).
     fn turn(&mut self, primary: bool, idx: usize, angle_deg: f32, turns: f32) {
         let mut t = turns;
+        let backlash = self.v("backlash");
         let mut gain = 1.0;
         let mut creep = false;
         if let Some(r) = &mut self.real {
@@ -197,7 +207,7 @@ impl Simulator {
             // backlash: reversing a screw first takes up the slack
             if let Some(&prev) = r.last_dir.get(&(primary, idx)) {
                 if prev * t < 0.0 {
-                    t = if t.abs() <= BACKLASH_TURNS { 0.0 } else { t - BACKLASH_TURNS * t.signum() };
+                    t = if t.abs() <= backlash { 0.0 } else { t - backlash * t.signum() };
                 }
             }
             if turns != 0.0 {
@@ -502,6 +512,8 @@ impl Source for Simulator {
         if key == "realistic" {
             if value > 0.5 && self.real.is_none() {
                 self.new_start();
+                // its bright parts would clip at the plain picture's exposure
+                self.setv("exposure", REAL_EXPOSURE_MS);
             } else if value <= 0.5 {
                 self.real = None;
                 self.scene = None;
@@ -555,5 +567,60 @@ impl Source for Simulator {
         self.last = Instant::now();
         self.seq += 1;
         Ok(Some(Frame { w: W, h: H, channels: 3, data, seq: self.seq }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// px the RC's secondary reading moves for a turn after one the other way.
+    fn reversed_eighth(backlash: Option<f64>) -> f32 {
+        let mut sim = Simulator::new();
+        sim.set_control("seed", 7.0, false).unwrap();
+        sim.set_control("realistic", 1.0, false).unwrap();
+        if let Some(b) = backlash {
+            sim.set_control("backlash", b, false).unwrap();
+        }
+        sim.set_control("turn:S:0:0", 0.125, false).unwrap();
+        let a = sim.rc_truth().unwrap().0;
+        sim.set_control("turn:S:0:0", -0.125, false).unwrap();
+        let b = sim.rc_truth().unwrap().0;
+        ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn realistic_starts_are_well_exposed() {
+        for scope in [0.0, 1.0] {
+            for seed in 101..113 {
+                let mut sim = Simulator::new();
+                sim.set_control("scope", scope, false).unwrap();
+                sim.set_control("exposure", 40.0, false).unwrap();
+                sim.set_control("seed", seed as f64, false).unwrap();
+                sim.set_control("realistic", 1.0, false).unwrap();
+                let f = sim.read().unwrap().unwrap();
+                let (sc, g) = sim.real_info().unwrap();
+                // the part the app meters: inside the outer ring
+                let px: Vec<u8> = (0..f.h * f.w)
+                    .filter(|i| {
+                        let (x, y) = ((i % f.w) as f32 - g.tube.0, (i / f.w) as f32 - g.tube.1);
+                        x * x + y * y <= sc.tube_r * sc.tube_r
+                    })
+                    .map(|i| f.data[i * 3 + 1])
+                    .collect();
+                let e = crate::guided::judge_exposure(&px);
+                assert_eq!(e.0, crate::guided::Exposure::Ok, "scope {scope} seed {seed}: {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn backlash_is_small_and_adjustable() {
+        let none = reversed_eighth(Some(0.0));
+        let normal = reversed_eighth(None);
+        let heavy = reversed_eighth(Some(0.05));
+        // a reversed 1/8 turn keeps at least 90 % of its movement
+        assert!(normal >= 0.9 * none && normal < none, "{normal} of {none}");
+        assert!((heavy / none - 0.6).abs() < 0.02, "{heavy} of {none}");
     }
 }

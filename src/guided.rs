@@ -446,6 +446,13 @@ pub fn guess_roles_for(kind: ScopeKind, rings: &[Circle], spot: Option<Circle>, 
     }
 }
 
+/// Whether every ring that was named is found steadily (80 % of frames). A
+/// ring nobody named (`radius` 0, e.g. an RC's camera reflection that isn't
+/// seen as a ring) is not needed, so it can't hold the wizard up.
+pub fn named_rings_hold(radii: [f32; 3], seen: [f32; 3]) -> bool {
+    radii.iter().zip(seen).all(|(r, s)| *r <= 0.0 || s >= 0.8)
+}
+
 /// Ring radii voted over several frames: rings found in at least 70 % of
 /// the frames are stable; any ring found in 30-70 % means the picture is not
 /// steady enough to name rings automatically.
@@ -596,24 +603,10 @@ pub fn readings_rc(rings: &[Circle], spot: Option<Circle>, axis: V2, roles: &Rin
     let mut edge = get(roles.secondary);
     let mut baffle = get(roles.baffle);
     let mut cam = get(roles.target);
+    let named_cam = roles.target > 0.0;
     let mut mark = get(roles.mark);
     let d = |a: &Circle, b: &Circle| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
-    let mut spot_used = false;
-    if cam.is_none() && roles.target <= 0.0 {
-        // the camera's reflection is often too small for the ring finder;
-        // the spot finder catches it inside the primary baffle's reflection
-        if let (Some(s), Some(b)) = (spot, baffle.or(edge)) {
-            let inside = d(&s, &b) + s.r <= b.r * 1.05;
-            // the secondary's mark is smaller (about half the camera
-            // reflection's size): never take it for the camera
-            let big_enough = edge.map(|e| s.r >= 0.13 * e.r).unwrap_or(true);
-            if inside && big_enough && s.r <= 0.6 * b.r && s.r >= 2.5 {
-                cam = Some(s);
-                spot_used = true;
-            }
-        }
-    }
-    if mark.is_none() && use_mark && !spot_used {
+    if mark.is_none() && use_mark {
         // only with the camera's reflection found, so the spot can't be it
         mark = match (spot, edge, cam) {
             (Some(s), Some(e), Some(c)) if s.r <= 0.12 * e.r && d(&s, &e) <= 0.3 * e.r && s.r < 0.8 * c.r => Some(s),
@@ -631,7 +624,9 @@ pub fn readings_rc(rings: &[Circle], spot: Option<Circle>, axis: V2, roles: &Rin
     }
     let centre = |c: &Circle| (c.x, c.y);
     let reference = mark.or(edge);
-    let probe = cam.or(baffle);
+    // one and the same feature in every frame: the two sit a px or so apart,
+    // so swapping between them would look like the mirror moving
+    let probe = if named_cam { cam } else { baffle };
     Readings {
         sec_position: None,
         sec_tilt: match (probe, reference) {
@@ -867,6 +862,11 @@ pub fn knob_response(screw: &str, before: V2, after: V2, turn: f32) -> KnobRespo
     KnobResponse { screw: screw.into(), px_per_turn: scale(d, 1.0 / turn), test_turn: turn, flags }
 }
 
+/// A test turn that moved the image less than this is too small to learn from
+/// reliably: ask for more, the same way. A healthy screw's 1/8 turn (or 1/4 on
+/// an RC's primary) moves the image 1 px or more.
+pub const TEST_MORE_PX: f32 = 0.9;
+
 /// Undoing the test turn should land within this of the start (px).
 pub fn returned(before: V2, back: V2, test_move: f32) -> bool {
     len(sub(back, before)) <= (0.35 * test_move).max(0.75)
@@ -919,8 +919,18 @@ pub struct Plan {
     pub partial: bool,
 }
 
-/// The smallest turn ever asked for (1/16, only while fine-tuning).
+/// The smallest measured turn asked for (1/16, only while fine-tuning).
+/// Anything smaller is a "touch": see `is_touch`.
 pub const QUANTUM: f32 = 1.0 / 16.0;
+
+/// The most a touch aims for: clearly less than 1/16 turn.
+const TOUCH_MAX: f32 = 0.75 * QUANTUM;
+
+/// A nudge smaller than 1/16 turn: nobody can turn that by numbers, so it is
+/// worded "less than 1/16" and judged only by what the image does.
+pub fn is_touch(turns: f32) -> bool {
+    turns != 0.0 && turns.abs() < QUANTUM * 0.99
+}
 
 /// Turn amounts the app asks for: 1/8, 1/4 and 1/2 turn, plus 1/16 while
 /// fine-tuning. Bigger moves are done as several steps.
@@ -1030,6 +1040,51 @@ pub fn one_screw(map: &[Option<V2>], err: V2, plan: &mut Plan) {
     plan.predicted = plan.moves.iter().fold(err, |e, m| add(e, scale(map[m.screw].unwrap(), m.turns)));
 }
 
+/// The next single-screw move for `err`: a step from `allowed_turns`, else
+/// (when every such step would overshoot) a touch of less than 1/16 turn, so
+/// there is always a way to go on. Empty only without a usable screw or error.
+pub fn next_move(map: &[Option<V2>], err: V2, max_turn: f32, tol: f32, asked: bool) -> Plan {
+    let mut plan = solve(map, err, max_turn, is_fine(len(err), tol, asked));
+    one_screw(map, err, &mut plan);
+    if !plan.moves.is_empty() || len(err) < 1e-3 {
+        return plan;
+    }
+    // any single screw, any step down to 1/16; then the ideal turn as a touch
+    let usable = || map.iter().enumerate().filter_map(|(i, v)| v.filter(|v| len(*v) > 1e-3).map(|v| (i, v)));
+    let after = |v: V2, t: f32| len(add(err, scale(v, t)));
+    let mut best: Option<(usize, V2, f32)> = None;
+    for (i, v) in usable() {
+        for t in allowed_turns(true).iter().filter(|t| **t <= max_turn).flat_map(|t| [*t, -*t]) {
+            if after(v, t) < len(err) - 0.05 && best.map(|(_, bv, bt)| after(v, t) < after(bv, bt)).unwrap_or(true) {
+                best = Some((i, v, t));
+            }
+        }
+    }
+    if best.is_none() {
+        for (i, v) in usable() {
+            let t = (-dot(err, v) / dot(v, v)).clamp(-TOUCH_MAX, TOUCH_MAX);
+            if t != 0.0 && best.map(|(_, bv, bt)| after(v, t) < after(bv, bt)).unwrap_or(true) {
+                best = Some((i, v, t));
+            }
+        }
+    }
+    if let Some((screw, v, turns)) = best {
+        plan.moves = vec![Move { screw, turns }];
+        plan.predicted = add(err, scale(v, turns));
+    }
+    plan
+}
+
+/// As `check_prediction`, for a touch: how far it went is up to the hand, so
+/// only a clear move the wrong way is worth a warning.
+pub fn check_touch(predicted_change: V2, observed_change: V2) -> Option<String> {
+    let p = len(predicted_change);
+    if p < 1e-6 || len(observed_change) < 1.0 || dot(observed_change, predicted_change) >= 0.0 {
+        return None;
+    }
+    check_prediction(scale(predicted_change, 2.0 / p), observed_change)
+}
+
 /// After a single-screw move, blend what was seen into that screw's map
 /// (screws often respond a little differently than the test turn showed).
 pub fn refine(old: V2, turns: f32, observed: V2) -> V2 {
@@ -1064,8 +1119,11 @@ pub fn check_prediction(predicted_change: V2, observed_change: V2) -> Option<Str
 // Text helpers
 // ---------------------------------------------------------------------------
 /// "1/8", "3/16", "1 1/4" (to the nearest 1/32 turn; the solver itself
-/// only asks for 1/16, 1/8, 1/4 and 1/2).
+/// only asks for 1/16, 1/8, 1/4 and 1/2), or "less than 1/16" for a touch.
 pub fn fraction(turns: f32) -> String {
+    if is_touch(turns) {
+        return "less than 1/16".into();
+    }
     let n = (turns.abs() * 32.0).round() as u32;
     let (whole, rest) = (n / 32, n % 32);
     let frac = if rest == 0 {
@@ -1101,6 +1159,9 @@ pub fn viewpoint(m: Mirror) -> &'static str {
 /// "Turn B 1/8 clockwise" (the viewpoint is shown separately).
 pub fn turn_short(screw: &str, turns: f32) -> String {
     let dir = if turns >= 0.0 { "clockwise" } else { "counter-clockwise" };
+    if is_touch(turns) {
+        return format!("Turn {screw} just a touch, LESS THAN 1/16 turn, {dir}");
+    }
     format!("Turn {screw} {} {dir}", fraction(turns))
 }
 
@@ -1128,6 +1189,52 @@ pub struct TurnEntry {
     /// How far the image was expected to move (px), for collimation moves.
     #[serde(default)]
     pub expected: Option<f32>,
+    /// Which adjustment pass it belongs to: 1 = `passes[0]`; 0 = none.
+    #[serde(default)]
+    pub pass: usize,
+}
+
+/// One go at adjusting a mirror. Going back to it later is another pass, so
+/// the report can show each one, also when it turned out no turn was needed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Pass {
+    pub mirror: Mirror,
+    pub start: V2,
+    pub end: V2,
+    /// Log entries made before this pass started.
+    pub first_log: usize,
+}
+
+/// Start a pass on `m` with reading `v`, or carry on with the last one if it
+/// was on the same mirror and nothing has been turned since. Returns its number (from 1).
+pub fn begin_pass(passes: &mut Vec<Pass>, log: &[TurnEntry], m: Mirror, v: V2) -> usize {
+    let n = passes.len();
+    if let Some(p) = passes.last_mut().filter(|p| p.mirror == m) {
+        if log.iter().skip(p.first_log).all(|e| e.pass == n) {
+            p.end = v;
+            return n;
+        }
+    }
+    passes.push(Pass { mirror: m, start: v, end: v, first_log: log.len() });
+    n + 1
+}
+
+/// "Secondary tilt, pass 2 (after primary aim)". `n` counts from 1.
+pub fn pass_title(kind: ScopeKind, passes: &[Pass], log: &[TurnEntry], n: usize) -> String {
+    let name = |m: Mirror| match (kind, m) {
+        (_, Mirror::Secondary) => "Secondary tilt",
+        (ScopeKind::Rc, Mirror::Primary) => "Primary aim",
+        (ScopeKind::Newtonian, Mirror::Primary) => "Primary tilt",
+    };
+    let p = &passes[n - 1];
+    let nth = passes[..n].iter().filter(|x| x.mirror == p.mirror).count();
+    if nth == 1 {
+        return name(p.mirror).to_string();
+    }
+    let prev = &passes[n - 2];
+    let locked = log.iter().take(p.first_log).skip(prev.first_log).any(|e| e.purpose == "snug lock");
+    let after = if locked { "locking".to_string() } else { name(prev.mirror).to_lowercase() };
+    format!("{}, pass {nth} (after {after})", name(p.mirror))
 }
 
 impl TurnEntry {
@@ -1219,6 +1326,23 @@ impl Step {
     }
 }
 
+/// Where the wizard goes next. Back always wins and always lands on the
+/// previous step; the wizard only moves forward when Continue is pressed (or
+/// the test autopilot presses it, which stops for good once Back is used).
+/// `resume`: the step to return to after a detour to the camera step.
+pub fn navigate(step: Step, back: bool, forward: bool, resume: Option<Step>) -> Option<Step> {
+    if back {
+        return Some(step.prev());
+    }
+    if !forward {
+        return None;
+    }
+    match resume {
+        Some(r) if step == Step::Camera && r > step => Some(r),
+        _ => Some(step.next()),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AxisRecord {
     pub x: f32,
@@ -1275,6 +1399,8 @@ pub struct Session {
     pub axis: Option<AxisRecord>,
     pub knobs: KnobMaps,
     pub log: Vec<TurnEntry>,
+    /// Every adjustment pass, in order.
+    pub passes: Vec<Pass>,
     /// Final readings (px) and verdict once verified.
     pub verified: Option<String>,
     /// Readings when collimation started and at the final check (secondary
@@ -1299,6 +1425,7 @@ impl Default for Session {
             axis: None,
             knobs: KnobMaps::default(),
             log: Vec::new(),
+            passes: Vec::new(),
             verified: None,
             start_readings: [None; 3],
             final_readings: [None; 3],
@@ -1530,6 +1657,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unnamed_ring_does_not_block_the_wizard() {
+        // realistic RC: the camera reflection isn't found as a ring
+        assert!(named_rings_hold([61.0, 29.0, 0.0], [1.0, 1.0, 0.0]));
+        assert!(!named_rings_hold([61.0, 29.0, 0.0], [1.0, 0.5, 0.0]));
+        assert!(!named_rings_hold([61.0, 29.0, 11.0], [1.0, 1.0, 0.4]));
+        assert!(named_rings_hold([0.0, 240.0, 43.0], [0.0, 0.9, 0.85]));
+    }
+
+    #[test]
     fn rc_readings_autocollimation_and_aim() {
         let axis = (1000.0, 500.0);
         let roles = RingRoles { rc: true, drawtube: 142.0, secondary: 59.0, baffle: 29.0, target: 11.0, mark: 5.0, ..Default::default() };
@@ -1544,18 +1680,40 @@ mod tests {
         let no_mark = RingRoles { mark: 0.0, ..roles };
         let r = readings(&rings[..4], None, axis, &no_mark, true);
         assert_eq!(r.sec_tilt, Some((3.0, 2.0)));
-        // camera reflection only seen by the spot finder (inside the dark disc)
+        // no camera reflection named: the baffle's reflection, whatever the
+        // spot finder sees in some of the frames
         let no_cam = RingRoles { target: 0.0, mark: 0.0, ..roles };
-        let spot = circ(1009.0, 499.0, 9.0);
-        let r = readings(&rings[..3], Some(spot), axis, &no_cam, true);
-        assert_eq!(r.sec_tilt, Some((3.0, 2.0)));
-        // nor that: the baffle reflection stands in
+        let r = readings(&rings[..3], Some(circ(1009.0, 499.0, 9.0)), axis, &no_cam, true);
+        assert_eq!(r.sec_tilt, Some((2.0, 1.0)));
+        // named but not seen in this frame: no reading, not another feature's
+        assert_eq!(readings(&rings[..3], None, axis, &roles, true).sec_tilt, None);
         let r = readings(&rings[..3], None, axis, &no_cam, true);
         assert_eq!(r.sec_tilt, Some((2.0, 1.0)));
         // the tolerances follow the secondary's size, provisional and fixed
         let t = tolerances_for(&ScopeInfo::default(), 59.0, 59.0, false);
         assert!((t.sec_tilt - 1.18).abs() < 1e-3 && (t.pri_tilt - 2.36).abs() < 1e-3);
         assert!((annulus_unevenness_pct((3.0, 0.0), 59.0, 29.0) - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn back_reaches_every_step_and_nothing_moves_on_by_itself() {
+        for (i, s) in Step::ALL.iter().enumerate() {
+            // Back: the previous step, even if Continue fires in the same frame
+            let want = Step::ALL[i.saturating_sub(1)];
+            assert_eq!(navigate(*s, true, false, None), Some(want));
+            assert_eq!(navigate(*s, true, true, Some(Step::Rings)), Some(want));
+            // no button: stay
+            assert_eq!(navigate(*s, false, false, Some(Step::Rings)), None);
+        }
+        // from Name the rings back to the exposure, one step at a time
+        let mut s = Step::Rings;
+        for want in [Step::Axis, Step::Layout, Step::Scope, Step::Camera] {
+            s = navigate(s, true, false, None).unwrap();
+            assert_eq!(s, want);
+        }
+        assert_eq!(navigate(s, false, true, None), Some(Step::Scope));
+        // after "Adjust exposure", Continue returns to the rings
+        assert_eq!(navigate(Step::Camera, false, true, Some(Step::Rings)), Some(Step::Rings));
     }
 
     #[test]
@@ -1595,6 +1753,39 @@ mod tests {
         let mut with = rings.clone();
         with.push(c(1006.0, 512.0, 29.5));
         assert_eq!(add_dark_disc(&with, Some(shadow)).len(), 4);
+    }
+
+    #[test]
+    fn there_is_always_a_next_move() {
+        // sensitive screws, small leftover errors in every direction: where the
+        // steps can't help, a touch of less than 1/16 the right way is offered
+        let map = three(60.0, 35.0);
+        let mut touches = 0;
+        for k in 0..72 {
+            let a = (k as f32 * 5.0).to_radians();
+            for r in [0.4, 1.0, 1.8, 6.0, 25.0] {
+                let err = (r * a.cos(), r * a.sin());
+                for asked in [false, true] {
+                    let p = next_move(&map, err, 0.5, 0.5, asked);
+                    assert_eq!(p.moves.len(), 1, "stuck at {err:?}");
+                    assert!(len(p.predicted) < len(err), "{err:?} -> {:?}", p.predicted);
+                    let t = p.moves[0].turns;
+                    if is_touch(t) {
+                        touches += 1;
+                    } else {
+                        assert!(allowed_turns(true).iter().any(|x| approx(t.abs(), *x, 1e-6)), "{t}");
+                    }
+                }
+            }
+        }
+        assert!(touches > 50, "{touches}");
+        // nothing to do, or nothing to do it with
+        assert!(next_move(&map, (0.0, 0.0), 0.5, 0.5, true).moves.is_empty());
+        assert!(next_move(&[None, None], (5.0, 5.0), 0.5, 0.5, true).moves.is_empty());
+        // a touch is judged by direction only
+        assert_eq!(check_touch((0.3, 0.0), (2.5, 0.2)), None);
+        assert_eq!(check_touch((0.3, 0.0), (-0.4, 0.0)), None);
+        assert!(check_touch((0.3, 0.0), (-2.0, 0.0)).unwrap().contains("opposite"));
     }
 
     #[test]
@@ -1864,12 +2055,17 @@ mod tests {
         assert_eq!(fraction(0.125), "1/8");
         assert_eq!(fraction(-0.1875), "3/16");
         assert_eq!(fraction(1.25), "1 1/4");
-        assert_eq!(fraction(0.03125), "1/32");
+        // under 1/16 there is no number to turn by
+        assert_eq!(fraction(0.03125), "less than 1/16");
+        assert_eq!(fraction(0.0625), "1/16");
+        assert_eq!(fraction(0.0), "0");
+        assert_eq!(turn_short("B", 0.02), "Turn B just a touch, LESS THAN 1/16 turn, clockwise");
+        assert_eq!(turn_text(Mirror::Secondary, "X", -0.02), "Turn X less than 1/16 turn counter-clockwise (seen from the FRONT of the tube)");
         assert_eq!(fraction(2.0), "2");
         assert_eq!(turn_short("C", -0.5), "Turn C 1/2 counter-clockwise");
         assert_eq!(turn_text(Mirror::Primary, "B", 0.125), "Turn B 1/8 turn clockwise (seen from the BACK of the tube)");
         assert_eq!(turn_text(Mirror::Secondary, "X", -0.25), "Turn X 1/4 turn counter-clockwise (seen from the FRONT of the tube)");
-        let e = TurnEntry { when: String::new(), mirror: Mirror::Primary, screw: "A".into(), turns: 0.0625, purpose: "collimation".into(), before: None, after: None, expected: None };
+        let e = TurnEntry { when: String::new(), mirror: Mirror::Primary, screw: "A".into(), turns: 0.0625, purpose: "collimation".into(), before: None, after: None, expected: None, pass: 0 };
         assert_eq!(e.undo_hint(), "Turn A 1/16 turn counter-clockwise (seen from the BACK of the tube)");
     }
 

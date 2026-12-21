@@ -33,10 +33,10 @@ Guided Mode is the home screen: a slim top bar (step progress, camera status, **
 
 **Collimation**
 
-8. **Secondary tilt** and 9. **Primary tilt** (RC: **Primary aim (rough)**): the app turns the settled reading into instructions from the knob map, e.g. *Turn B 1/8 turn clockwise (seen from the BACK of the tube)*. One screw per move, always 1/8, 1/4 or 1/2 turn (1/16 is used only when fine-tuning: within about twice the tolerance, or after *Fine-tune anyway*); bigger corrections take several moves, with the screw highlighted on the diagram and the expected image movement. After you press *Done, I turned it* it waits for the image to settle, reports how far the image moved against what it predicted, refines the map, and warns if the screws stop behaving like the map.
+8. **Secondary tilt** and 9. **Primary tilt** (RC: **Primary aim (rough)**): the app turns the settled reading into instructions from the knob map, e.g. *Turn B 1/8 turn clockwise (seen from the BACK of the tube)*. One screw per move, always 1/8, 1/4 or 1/2 turn (1/16 is used only when fine-tuning: within about twice the tolerance, or after *Fine-tune anyway*); bigger corrections take several moves. When even 1/16 would overshoot it asks for *just a touch, less than 1/16 turn*, so you can always go on, and judges it only by what the image does. Each move comes with the screw highlighted on the diagram and the expected image movement. After you press *Done, I turned it* it waits for the image to settle, reports how far the image moved against what it predicted, refines the map, and warns if the screws stop behaving like the map.
 10. **Lock up**: snug all the lock screws together, a little on each in turn, while the app watches. It warns live if the image moves more than 1.5 px, and offers to retry or re-adjust.
-11. **Final check**: settled single-frame readings against the tolerances. RC: PASS/FIX for the secondary, ROUGH OK/ROUGH for the primary aim, annulus evenness as information. Newtonian: PASS/FIX, secondary centring as information. Then a snapshot and the report.
-12. **Star test** reminder: on an RC, finish the primary on a defocused star. (A guided star test is planned.)
+11. **Final check**: settled single-frame readings against the tolerances. PASS or FAIL for each mirror. RC: the limits are provisional, and annulus evenness is information. Newtonian: secondary centring as information. Then a snapshot and the report.
+12. **Star test** reminder. RC: adjust the primary on a defocused star in the centre of the field, then balance the corners with small secondary adjustments, going back and forth if needed. (A guided star test is planned.)
 
 **Clockwise** is always as seen by someone looking at that screw from its own end of the tube: from behind the primary for A/B/C, from the front for X/Y/Z. The same physical twist is therefore "clockwise" at one end and "counter-clockwise" at the other.
 
@@ -62,7 +62,7 @@ Newtonian (experimental):
 
 **Newtonian tolerance.** The primary may miss the focuser axis by about F³/92 mm at the focus (f/4: 0.70 mm, f/5: 1.36 mm, f/6: 2.35 mm). The camera near the focus sees its own reflection 2δ/f away from the mirror centre, so in the image this becomes `4·δ·r_primary_px / D` pixels. Secondary tilt passes within 2 % of the primary's image radius, secondary position within 3 % of the secondary's radius. When the target is the secondary's shadow rather than the camera's reflection, the primary limit is halved (the shadow moves half as far).
 
-**Report**: at the final check (and the star-test step) *Create report* opens a preview of a PDF report: telescope, camera, mirror layout, axis calibration, the start and final readings with their limits and PASS/FIX, a before picture (start of collimation) and an after picture (final check) with the rings drawn on, and the whole turn log with measured against expected movement. *Save PDF* writes it (default: the snapshot folder).
+**Report**: at the final check (and the star-test step) *Create report* opens a preview of a PDF report: telescope, camera, mirror layout, axis calibration, the start and final readings with their limits and PASS/FAIL, every adjustment pass in order (also when the app sent you back to a mirror), a before picture (start of collimation) and an after picture (final check) with the rings drawn on, and the whole turn log with measured against expected movement. *Save PDF* writes it (default: the snapshot folder).
 
 **Simulator helpers**: the *... for me (simulator)* buttons appear only while the simulator is the connected camera, never with an ASCOM or USB camera.
 
@@ -106,9 +106,21 @@ The executable ends up in `target\release\BrightCAL.exe`.
 
 Building without UVC support: `cargo build --release --no-default-features`. ASCOM and UVC support are Windows only; elsewhere only the simulator and saved images are available.
 
+## Help & resources
+
+Published articles and manuals, also behind **Help** in the app:
+
+- High Point Scientific, *Mastering Small Ritchey-Chretien Collimation for Astrophotography*: A walk through collimating a small RC, from the bench to the star test. <https://www.highpointscientific.com/astronomy-hub/post/how-tos/mastering-small-ritchey-chretien-collimation-astrophotography>
+- Deep Sky Instruments, *A Procedure for Collimating Ritchey-Chretien and Other Cassegrain Telescopes*: Finishing on stars with a camera: primary for the centre, secondary for the corners. <http://www.deepskyinstruments.com/truerc/docs/DSI_Collimation_Procedure_Ver_1.0.pdf>
+- RC Optical Systems, *Ritchey-Chretien Alignment & Collimation*: What you see through the focuser and how to set each mirror by it. <http://www.rcopticalsystems.com/support/images/rcos_alignment_collimation.pdf>
+- iOptron, *Photron RC telescope manual*: Collimating a GSO-style RC with a Cheshire: the screws and what each does. <https://www.ioptron.com/v/Manuals/611X_RC_Manual.pdf>
+- ASCOM Initiative, *ASCOM Platform*: Needed for ZWO and other astronomy cameras. <https://ascom-standards.org/>
+- ZWO, *ASI Cameras Software Manual (Windows)*: Installing the ASI camera and ASCOM drivers. <https://i.zwoastro.com/zwo-website/manuals/ZWO_ASI_Cameras_Software_Manual_EN(Windows).pdf>
+- Publications of the Astronomical Society of the Pacific, *Generic Misalignment Aberration Patterns in Wide-Field Telescopes*: The theory: how tilted mirrors cause coma and astigmatism. <https://iopscience.iop.org/article/10.1086/661111>
+
 ## Roadmap
 
-- Guided star test: finish the primary on a defocused star with the imaging camera.
+- Guided star test: finish on a star with the imaging camera.
 - Newtonian mode tested on a real telescope.
 
 ## Collimating with it (manual mode)

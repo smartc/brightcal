@@ -4,6 +4,7 @@ mod app;
 mod ascom;
 mod camera;
 mod guide;
+mod help;
 mod guided;
 mod guided_selftest;
 mod layouts;
@@ -90,7 +91,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("BrightCAL — electronic collimator")
+            .with_title(concat!("BrightCAL ", env!("CARGO_PKG_VERSION"), " — electronic collimator"))
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: logo::rgba(64, false), width: 64, height: 64 })),

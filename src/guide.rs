@@ -28,6 +28,8 @@ pub fn labelled_view_rc() -> View {
     sim.set_control("scope", 0.0, false).unwrap();
     sim.set_control("seed", SEED as f64, false).unwrap();
     sim.set_control("realistic", 1.0, false).unwrap();
+    // brighter than needed for measuring, so the faint parts show in print
+    sim.set_control("exposure", 20.0, false).unwrap();
     sim.set_control("vanes", 0.6, false).unwrap();
     let f = sim.read().unwrap().unwrap();
     let (sc, g) = sim.real_info().unwrap();
@@ -86,6 +88,8 @@ pub fn labelled_view() -> View {
     sim.set_control("scope", 1.0, false).unwrap();
     sim.set_control("seed", SEED as f64, false).unwrap();
     sim.set_control("realistic", 1.0, false).unwrap();
+    // brighter than needed for measuring, so the faint parts show in print
+    sim.set_control("exposure", 20.0, false).unwrap();
     sim.set_control("vanes", 0.6, false).unwrap();
     let f = sim.read().unwrap().unwrap();
     let (sc, g) = sim.real_info().unwrap();
@@ -273,6 +277,22 @@ impl Flow {
                 toks.push((w.replace('*', ""), bold, sp));
             }
         }
+        // a word wider than the line (a long web address) is cut to fit
+        let toks: Vec<(String, bool, bool)> = toks
+            .into_iter()
+            .flat_map(|(w, b, sp)| {
+                let mut parts = vec![String::new()];
+                for ch in w.chars() {
+                    let last = parts.last_mut().unwrap();
+                    if !last.is_empty() && report::text_w_bold(&format!("{last}{ch}"), size) > width {
+                        parts.push(ch.to_string());
+                    } else {
+                        last.push(ch);
+                    }
+                }
+                parts.into_iter().enumerate().map(move |(i, p)| (p, b, sp && i == 0)).collect::<Vec<_>>()
+            })
+            .collect();
         let space = report::text_w(" ", size);
         let width_of = |t: &(String, bool, bool)| if t.1 { report::text_w_bold(&t.0, size) } else { report::text_w(&t.0, size) };
         let mut lines: Vec<Vec<(String, bool, bool)>> = vec![Vec::new()];
@@ -406,15 +426,12 @@ pub fn guide_pages(md: &str, dir: &Path, views: &[(&str, &View)]) -> (Vec<Page>,
             }
         } else if let Some(t) = line.strip_prefix("- ") {
             f.need(6.0);
-            let y = f.y;
-            f.y += 0.0;
-            let start = f.pages.len();
+            // the first line fits on this page (see `need`), so its bullet is
+            // here even if the rest of the item runs on to the next page
+            let first_y = f.y + 10.0 * 0.3528 * 1.45;
+            let page = f.pages.len() - 1;
             f.para(M + 5.0, width - 5.0, 10.0, INK, t);
-            // bullet on the first line of the item
-            let first_y = if f.pages.len() == start { y + 10.0 * 0.3528 * 1.45 } else { M + 4.0 + 10.0 * 0.3528 * 1.45 };
-            let pi = start - 1;
-            let last = f.pages.len() - 1;
-            f.pages[pi.min(last)].ops.push(Op::Circle { cx: M + 1.6, cy: first_y - 1.2, r: 0.7, fill: Some(ACCENT), stroke: None });
+            f.pages[page].ops.push(Op::Circle { cx: M + 1.6, cy: first_y - 1.2, r: 0.7, fill: Some(ACCENT), stroke: None });
             f.y += 0.8;
         } else if let Some((num, rest)) = line.split_once(". ").filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty()) {
             f.need(6.0);
@@ -485,6 +502,35 @@ mod tests {
         for want in ["Section", "a bullet", "1.", "Step", ": one", "two", "bold", "Intro"] {
             assert!(texts.iter().any(|t| t.contains(want)), "{want} missing: {texts:?}");
         }
+    }
+
+    #[test]
+    fn long_addresses_wrap_and_bullets_stay_with_their_item() {
+        let item = "- An article about something or other, with quite a long description to fill the line: https://example.com/a/very/long/path/that/goes/on/and/on/without/any/space/until/it/is/wider/than/the/page/itself/so/it/has/to/be/cut\n";
+        let md = item.repeat(40);
+        let (pages, _) = guide_pages(&md, Path::new("."), &[]);
+        assert!(pages.len() >= 2);
+        let mut bullets = 0;
+        for p in &pages {
+            let mut lines = Vec::new();
+            for o in &p.ops {
+                if let Op::Text { x, y, size, text, .. } = o {
+                    assert!(x + report::text_w(text, *size) <= PAGE_W - M + 1.0, "too wide: {text}");
+                    if text.contains("An article") {
+                        lines.push(*y);
+                    }
+                }
+            }
+            for o in &p.ops {
+                if let Op::Circle { cy, r, .. } = o {
+                    if (*r - 0.7).abs() < 1e-6 {
+                        bullets += 1;
+                        assert!(lines.iter().any(|y| (y - 1.2 - cy).abs() < 0.01), "stray bullet at {cy}");
+                    }
+                }
+            }
+        }
+        assert_eq!(bullets, 40);
     }
 
     #[test]

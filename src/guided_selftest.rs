@@ -27,6 +27,7 @@ struct Rig {
     roles: g::RingRoles,
     turns: usize,
     log: Vec<g::TurnEntry>,
+    passes: Vec<g::Pass>,
     realistic: bool,
     rc: bool,
     /// Use the centre spot (Newtonian) or the secondary's mark (RC).
@@ -142,13 +143,13 @@ fn tilt(rig: &mut Rig, lay: &Layout, maps: &g::KnobMaps, m: Mirror, t: f32) -> b
     let mut ok = false;
     for step in 1..=12 {
         let v = rig.reading(m);
+        let pass = g::begin_pass(&mut rig.passes, &rig.log, m, v);
         if mag(v) <= t {
             println!("  {} in tolerance after {} moves: {:.2} px (limit {t:.2})", rig.what(m), step - 1, mag(v));
             ok = true;
             break;
         }
-        let mut plan = g::solve(&vec, v, 0.5, g::is_fine(mag(v), t, false));
-        g::one_screw(&vec, v, &mut plan); // one screw per move, like the app
+        let plan = g::next_move(&vec, v, 0.5, t, false); // one screw per move, like the app
         if plan.moves.is_empty() {
             println!("  {}: solver has no move at {:.2} px", m.name(), mag(v));
             break;
@@ -171,6 +172,7 @@ fn tilt(rig: &mut Rig, lay: &Layout, maps: &g::KnobMaps, m: Mirror, t: f32) -> b
                 before: Some(v),
                 after: Some(after),
                 expected: Some(exp),
+                pass,
             });
         }
         let pred = (plan.predicted.0 - v.0, plan.predicted.1 - v.1);
@@ -200,6 +202,7 @@ pub fn run(report: Option<&std::path::Path>, seed: Option<u64>, rc: bool) -> boo
         roles: g::RingRoles::new(rc),
         turns: 0,
         log: Vec::new(),
+        passes: Vec::new(),
         realistic: seed.is_some(),
         rc,
         use_spot: if rc { scope.sec_mark } else { scope.centre_spot },
@@ -335,12 +338,12 @@ pub fn run(report: Option<&std::path::Path>, seed: Option<u64>, rc: bool) -> boo
             let label = lay.mirror(m).screws[i].label.clone();
             // a 1/8 test turn, bigger if the image hardly moves (as the app does)
             let before = rig.reading(m);
-            let mut tt = 0.125;
+            let mut tt = if rc && m == Mirror::Primary { 0.25 } else { 0.125 };
             let mut after;
             loop {
                 rig.turn(&lay, m, i, tt);
                 after = rig.reading(m);
-                if mag((after.0 - before.0, after.1 - before.1)) >= 1.5 || tt >= 0.5 {
+                if mag((after.0 - before.0, after.1 - before.1)) >= g::TEST_MORE_PX || tt >= 0.5 {
                     break;
                 }
                 rig.turn(&lay, m, i, -tt);
@@ -418,7 +421,21 @@ pub fn run(report: Option<&std::path::Path>, seed: Option<u64>, rc: bool) -> boo
     }
 
     // --- final check --------------------------------------------------------
-    let r = rig.readings(6);
+    let mut r = rig.readings(6);
+    // out by a hair after the locks: the app says FAIL and sends the user back
+    for _ in 0..2 {
+        let out = |v: Option<V2>, l: f32| v.map(|v| mag(v) > l).unwrap_or(false);
+        let (s, p) = (out(r.sec_tilt, tol.sec_tilt), out(r.pri_tilt, tol.pri_tilt));
+        if !s && !p {
+            break;
+        }
+        println!("  final check: back to the {}", if s { "secondary" } else { "primary" });
+        let (m, t) = if s { (Mirror::Secondary, tol.sec_tilt) } else { (Mirror::Primary, tol.pri_tilt) };
+        if !tilt(&mut rig, &lay, &maps, m, t) {
+            return false;
+        }
+        r = rig.readings(6);
+    }
     let vals = [r.sec_position.map(mag), r.sec_tilt.map(mag), r.pri_tilt.map(mag)];
     let lim = [tol.sec_position, tol.sec_tilt, tol.pri_tilt];
     // secondary position is information only
@@ -481,6 +498,7 @@ pub fn run(report: Option<&std::path::Path>, seed: Option<u64>, rc: bool) -> boo
             decentre_mm: tol.decentre_mm,
             target_shadow: rig.roles.target_shadow,
             log: rig.log.clone(),
+            passes: rig.passes.clone(),
             before: Some(before),
             after: Some(rig.picture()),
         };

@@ -20,9 +20,6 @@ const PT: usize = 2; // primary tilt
 const LOCK_SHIFT_PX: f32 = 1.5;
 /// Default test turn for the knob map.
 const TEST_TURN: f32 = 0.125;
-/// A test turn that moved the image less than this asks for a bit more
-/// turn the same way (the first part often only takes up slack).
-const TEST_MORE_PX: f32 = 1.5;
 /// The most a test turn grows to.
 const TEST_MAX_TURN: f32 = 0.5;
 /// Largest turn of one screw asked for in one step.
@@ -89,13 +86,17 @@ struct AdjState {
     stalls: u32,
     note: Option<String>,
     fine_tune: bool,
+    /// The adjustment pass being worked on (0 = not started).
+    pass: usize,
+    /// Said with the instruction: why the move is so small.
+    hint: Option<String>,
     /// How the last move went ("moved 4.1 px, expected 4.5 px").
     last_result: Option<(String, bool)>,
 }
 
 impl AdjState {
     fn new(m: Mirror) -> Self {
-        AdjState { mirror: m, phase: AdjPhase::Measure, plan: None, before: None, log_from: 0, steps: 0, stalls: 0, note: None, fine_tune: false, last_result: None }
+        AdjState { mirror: m, phase: AdjPhase::Measure, plan: None, before: None, log_from: 0, steps: 0, stalls: 0, note: None, fine_tune: false, pass: 0, hint: None, last_result: None }
     }
 }
 
@@ -158,6 +159,10 @@ pub(crate) struct GuidedUi {
     pub pick_role: Option<usize>,
     /// The "secondary centring" explanation is open.
     pub show_sec_info: bool,
+    /// Help & resources window is open.
+    pub show_help: bool,
+    /// Step to return to from the camera step ("Adjust exposure").
+    return_to: Option<Step>,
     /// Ring radii of the last detections (Name the rings step).
     ring_votes: std::collections::VecDeque<Vec<f32>>,
     /// Report pictures: when collimation started and at the final check.
@@ -206,6 +211,8 @@ impl GuidedUi {
             hold: false,
             pick_role: None,
             show_sec_info: false,
+            show_help: std::env::var("BRIGHTCAL_SHOW_HELP").is_ok(),
+            return_to: None,
             ring_votes: Default::default(),
             before_img: None,
             after_img: None,
@@ -219,6 +226,8 @@ impl GuidedUi {
             "Report".into()
         } else if self.session.step == Step::KnobMap && self.knob.phase == KnobPhase::Loosen && !self.knob.review {
             "KnobLoosen".into()
+        } else if self.adj.phase == AdjPhase::Instruct && self.adj.hint.is_some() && matches!(self.session.step, Step::SecTilt | Step::PriTilt) {
+            "Touch".into()
         } else {
             format!("{:?}", self.session.step)
         }
@@ -234,6 +243,12 @@ impl GuidedUi {
 
     fn reset_settle(&mut self, i: usize) {
         self.settle[i].reset();
+    }
+
+    /// The picture changed size: votes on the old rings don't count.
+    pub fn ring_votes_reset(&mut self) {
+        self.ring_votes.clear();
+        self.reset_all_settle();
     }
 
     fn reset_all_settle(&mut self) {
@@ -475,6 +490,7 @@ impl App {
             before,
             after: None,
             expected: None,
+            pass: 0,
         });
         self.gdirty();
     }
@@ -501,7 +517,9 @@ impl App {
         }
         let frames: Vec<Vec<f32>> = self.guided.ring_votes.iter().cloned().collect();
         let (stable, steady) = g::vote_rings(&frames);
-        if !steady || stable.len() < 2 {
+        // an RC's rings are told apart by size and brightness, so a faint extra
+        // ring that comes and goes doesn't matter as long as the steady ones do
+        if (!steady && !self.rc()) || stable.len() < 2 {
             return None;
         }
         let rings = self.guided_rings();
@@ -549,6 +567,10 @@ impl App {
                 let mut vanes = get("vanes");
                 if ui.add(egui::Slider::new(&mut vanes, 0.0..=1.0).text("spider vanes")).changed() {
                     cap.set("vanes", vanes, false);
+                }
+                let mut slack = get("backlash");
+                if ui.add(egui::Slider::new(&mut slack, 0.0..=0.05).fixed_decimals(3).text("screw backlash (turns)")).changed() {
+                    cap.set("backlash", slack, false);
                 }
             }
         });
@@ -649,6 +671,13 @@ impl App {
         }
         if self.is_sim() {
             if let Some(cap) = &self.capture {
+                // test hook: BRIGHTCAL_SIM_SEED=7 runs on the realistic simulator
+                if let (true, Some(sd)) = (self.shot.is_some(), std::env::var("BRIGHTCAL_SIM_SEED").ok().and_then(|v| v.parse::<f64>().ok())) {
+                    if cap.specs().iter().any(|s| s.key == "realistic" && s.value < 0.5) {
+                        cap.set("seed", sd, false);
+                        cap.set("realistic", 1.0, false);
+                    }
+                }
                 let want = if self.rc() { 0.0 } else { 1.0 };
                 let have = cap.specs().iter().find(|s| s.key == "scope").map(|s| s.value);
                 if have.map(|h| (h - want).abs() > 0.5).unwrap_or(false) {
@@ -751,12 +780,12 @@ impl App {
         let gate = self.next_gate(step);
         let advisory = matches!(step, Step::SecPosition | Step::SecTilt | Step::PriTilt | Step::Lock | Step::Verify);
         let done = if advisory { self.guided.step_ok } else { gate.is_ok() };
+        let (mut back, mut forward) = (false, false);
         if step != Step::StarTest && done {
             let label = if step == Step::Welcome { "Start" } else { "Continue" };
-            if theme::primary(ui, label) || self.auto_go() {
-                crate::log::log(&format!("guided: next from {:?}", step));
-                self.goto(step.next());
-            }
+            let resume = self.guided.return_to;
+            let label = if step == Step::Camera && resume.is_some() { "Back to the rings" } else { label };
+            forward = theme::primary(ui, label) || self.auto_go();
         } else if let Err(why) = &gate {
             if matches!(step, Step::Welcome | Step::Camera | Step::Scope | Step::Rings) {
                 ui.label(RichText::new(why).size(13.5).color(theme::muted()));
@@ -764,17 +793,32 @@ impl App {
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if step != Step::Welcome && theme::link(ui, "< Back") {
-                self.goto(step.prev());
-            }
+            back = step != Step::Welcome && theme::link(ui, "< Back");
             if advisory && !done && step != Step::StarTest {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::link(ui, "Continue anyway >") {
-                        self.goto(step.next());
-                    }
+                    forward |= theme::link(ui, "Continue anyway >");
                 });
             }
         });
+        if back {
+            // a person is driving: the test autopilot must not push on
+            self.guided.autopilot = false;
+        }
+        if self.guided.session.step == step {
+            if let Some(to) = g::navigate(step, back, forward, self.guided.return_to) {
+                crate::log::log(&format!("guided: {} from {step:?} to {to:?}", if back { "back" } else { "next" }));
+                self.guided.return_to = None;
+                self.goto(to);
+            }
+        }
+    }
+
+    /// From Name the rings to the exposure controls and back.
+    fn adjust_exposure(&mut self) {
+        self.goto(Step::Camera);
+        // the rings are looked at afresh with the new exposure
+        self.guided.ring_votes_reset();
+        self.guided.return_to = Some(Step::Rings);
     }
 
     /// Rings step: a click on the live view at image point (x, y) names the
@@ -867,6 +911,7 @@ impl App {
             decentre_mm: tol.decentre_mm,
             target_shadow: gs.roles.target_shadow,
             log: gs.log.clone(),
+            passes: gs.passes.clone(),
             before: self.guided.before_img.clone().or_else(|| Self::load_picture("guided_before.png")),
             after: self.guided.after_img.clone().or_else(|| Self::load_picture("guided_after.png")),
         }
@@ -1001,6 +1046,7 @@ impl App {
 
     fn goto(&mut self, s: Step) {
         self.guided.session.step = s;
+        self.guided.return_to = None;
         self.gdirty();
     }
 
@@ -1061,9 +1107,9 @@ impl App {
                     .into());
                 }
                 let seen = self.seen_frac();
-                // the secondary outline is optional (often faint); only rings it names must hold
-                let sec_ok = gs.roles.secondary <= 0.0 || seen[0] >= 0.8;
-                if self.guided.seen[2].len() < 10 || seen[1] < 0.8 || seen[2] < 0.8 || !sec_ok {
+                let r = &gs.roles;
+                let radii = [r.secondary, if r.rc { r.baffle } else { r.primary }, r.target];
+                if self.guided.seen[2].len() < 10 || !g::named_rings_hold(radii, seen) {
                     return Err("Each named ring must be detected steadily (80 % of frames). Pick rings that stay found.".into());
                 }
                 Ok(())
@@ -1424,6 +1470,29 @@ impl App {
                 });
             }
         }
+        let r = self.guided.session.roles;
+        if !r.complete() && self.guided.ring_votes.len() >= 12 {
+            let missing: Vec<&str> = if self.rc() {
+                let mut m = Vec::new();
+                if r.secondary <= 0.0 { m.push("secondary edge"); }
+                if r.target <= 0.0 && r.baffle <= 0.0 { m.push("primary-baffle reflection or camera reflection"); }
+                m
+            } else {
+                let mut m = Vec::new();
+                if r.primary <= 0.0 { m.push("primary"); }
+                if r.target <= 0.0 { m.push("camera reflection"); }
+                m
+            };
+            callout(
+                ui,
+                theme::warn(),
+                format!("Not found yet: {}. This is usually the exposure: too dark hides faint rings, too bright washes out edges.", missing.join(", ")),
+            );
+            if theme::secondary(ui, "Adjust exposure") {
+                self.adjust_exposure();
+                return;
+            }
+        }
         let roles_before = self.guided.session.roles;
         let mut roles = roles_before;
         let rows: Vec<(&str, Color32, &str)> = if self.rc() {
@@ -1431,7 +1500,7 @@ impl App {
                 ("Tube end", Color32::GRAY, "Outermost ring: the end of the tube at the primary. It moves with the camera (the focuser is on the primary's plate), so it shows if the camera is moved. Optional."),
                 ("Secondary edge", Color32::from_rgb(255, 220, 60), "The outer edge of the bright annulus: the secondary mirror's edge, with the primary mirror seen inside it."),
                 ("Primary-baffle reflection", Color32::from_rgb(0, 220, 255), "The large dark disc inside the bright annulus: the primary baffle seen in the secondary."),
-                ("Camera reflection", Color32::from_rgb(255, 80, 255), "The small ring in the dark disc: the camera seen in the secondary. If no ring is named, the small spot found there is used."),
+                ("Camera reflection", Color32::from_rgb(255, 80, 255), "The small ring in the dark disc: the camera seen in the secondary. If it isn't found as a ring, the dark disc itself is used instead."),
                 ("Secondary mark", Color32::from_rgb(90, 230, 120), "The secondary's centre ring mark, if it shows up as a ring. Optional: without it, the centre of the secondary's edge is used."),
             ]
         } else {
@@ -1499,9 +1568,9 @@ impl App {
             let s = self.guided.readings.sec_tilt.is_some();
             ui.label(
                 RichText::new(if s {
-                    "Camera reflection: using the small spot found in the dark disc (magenta)."
+                    "Camera reflection: not found as a ring, so the dark disc (blue) is used instead."
                 } else {
-                    "Camera reflection: not found yet. Name it with Pick, or check that Detection ▸ Find centre spot is on."
+                    "Camera reflection: not found yet. Name it with Pick, or check that Detection > Find centre spot is on."
                 })
                 .small()
                 .color(if s { theme::good() } else { theme::warn() }),
@@ -1509,12 +1578,14 @@ impl App {
         }
         if !self.rc() && self.guided.session.scope.centre_spot {
             let s = self.spot.is_some();
-            ui.label(RichText::new(if s { "Centre spot: found (green)." } else { "Centre spot: not found yet (Detection ▸ Find centre spot)." }).small().color(if s { theme::good() } else { theme::warn() }));
+            ui.label(RichText::new(if s { "Centre spot: found (green)." } else { "Centre spot: not found yet (Detection > Find centre spot)." }).small().color(if s { theme::good() } else { theme::warn() }));
         }
         let seen = self.seen_frac();
         ui.label(RichText::new("How steadily each ring is found:").small());
         let names = if self.rc() { ["secondary edge", "primary-baffle reflection", "camera reflection"] } else { ["secondary", "primary", "camera reflection"] };
-        for (name, f) in names.iter().zip(seen) {
+        let r = self.guided.session.roles;
+        let radii = [r.secondary, if r.rc { r.baffle } else { r.primary }, r.target];
+        for ((name, f), _) in names.iter().zip(seen).zip(radii).filter(|(_, r)| *r > 0.0) {
             let col = if f >= 0.8 { theme::good() } else if f >= 0.4 { theme::warn() } else { theme::bad() };
             ui.label(RichText::new(format!("   {name}: {:.0} %", f * 100.0)).small().color(col));
         }
@@ -1533,6 +1604,9 @@ impl App {
         }
         if let Some(why) = self.guided.session.roles.conflict() {
             callout(ui, theme::bad(), why);
+        }
+        if self.guided.session.roles.complete() && theme::link(ui, "Ring missing? Adjust exposure") {
+            self.adjust_exposure();
         }
     }
 
@@ -1813,15 +1887,14 @@ impl App {
                             ui,
                             theme::warn(),
                             format!(
-                                "That moved the image only {moved:.1} px. Turn it a little more the same way: the first part of a turn \
-                                 often only takes up slack in the screw."
+                                "That moved the image only {moved:.1} px, too little to learn from. Turn it a little more the same way."
                             ),
                         );
                     } else {
                         callout(ui, theme::warn(), flag.advice());
                     }
                     // the main action full width on its own line; the others wrap below it
-                    let go_more = more && theme::primary(ui, "Turn 1/4 more");
+                    let go_more = more && theme::primary(ui, &format!("Turn {} more", g::fraction(turned)));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Keep and undo the turn").clicked() {
@@ -1842,7 +1915,8 @@ impl App {
                     if more && (go_more || self.auto_go()) {
                         // keep the turn already made; measure the extra turn from here
                         self.guided.knob.before = self.guided.knob.after;
-                        self.guided.knob.next_turn = 0.25f32.copysign(self.guided.knob.next_turn);
+                        // as much again, so the total (and its undo) stays 1/4 or 1/2
+                        self.guided.knob.next_turn = self.guided.knob.turned;
                         self.guided.knob.asking = None;
                         self.guided.knob.flags.clear();
                         self.guided.knob.phase = KnobPhase::Turn;
@@ -1869,7 +1943,7 @@ impl App {
                     self.guided.knob.asking = resp.flags.first().copied();
                     // a small move with room to turn more: ask for more, the same way
                     let moved = mag((v.0 - before.0, v.1 - before.1));
-                    if moved < TEST_MORE_PX && self.guided.knob.turned.abs() < TEST_MAX_TURN - 1e-3 && self.guided.knob.asking.is_none() {
+                    if moved < g::TEST_MORE_PX && self.guided.knob.turned.abs() < TEST_MAX_TURN - 1e-3 && self.guided.knob.asking.is_none() {
                         self.guided.knob.asking = Some(KnobFlag::NoMovement);
                     }
                     if self.guided.knob.asking.is_none() {
@@ -2004,7 +2078,7 @@ impl App {
                     ui,
                     theme::warn(),
                     "A rough setting: on a GSO-style RC the focuser rides on the primary's plate, so this is only as good as \
-                     the focuser's squareness to the mirror. Finish the primary on a defocused star (a future feature).",
+                     the focuser's squareness to the mirror. A star test has the last word (see the final step).",
                 );
             }
         };
@@ -2086,6 +2160,16 @@ impl App {
                         }
                         self.gdirty();
                     }
+                    // the first settled reading starts a pass, later ones update it
+                    {
+                        let gs = &mut self.guided.session;
+                        if self.guided.adj.pass == 0 || self.guided.adj.pass > gs.passes.len() {
+                            self.guided.adj.pass = g::begin_pass(&mut gs.passes, &gs.log, m, v);
+                            self.guided.dirty = true;
+                        } else {
+                            gs.passes[self.guided.adj.pass - 1].end = v;
+                        }
+                    }
                     let fine = self.guided.adj.fine_tune;
                     if mag(v) <= tol && !fine {
                         if self.guided.adj.steps == 0 {
@@ -2104,10 +2188,25 @@ impl App {
                         // the primary is judged through the secondary: check once that
                         // the secondary has not drifted while the primary was adjusted
                         if m == Mirror::Primary {
-                            if let Some(sv) = self.guided.readings.sec_tilt {
+                            // a settled reading: one noisy frame must not send
+                            // the user back for nothing
+                            let sv = match self.guided.settle[ST].state(self.guided.now()) {
+                                Settle::Settled(sv) => Some(sv),
+                                Settle::Drifting { .. } => self.guided.settle[ST].last(),
+                                _ if self.guided.readings.sec_tilt.is_some() => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(RichText::new("Checking that the secondary hasn't moved...").color(theme::muted()));
+                                    });
+                                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                                    return;
+                                }
+                                _ => None,
+                            };
+                            if let Some(sv) = sv {
                                 if mag(sv) > tol_all.sec_tilt {
                                     callout(ui, theme::warn(), format!("The secondary tilt has drifted to {:.1} px (limit {:.1}). Re-check it first.", mag(sv), tol_all.sec_tilt));
-                                    if theme::secondary(ui, "Back to secondary tilt") {
+                                    if theme::secondary(ui, "Back to secondary tilt") || self.auto_go() {
                                         self.goto(Step::SecTilt);
                                     }
                                     return;
@@ -2119,24 +2218,30 @@ impl App {
                             (true, Mirror::Primary) => "Primary aim in tolerance (rough) - OK".to_string(),
                             (_, m) => format!("{} tilt in tolerance - OK", if m == Mirror::Primary { "Primary" } else { "Secondary" }),
                         });
-                        if theme::link(ui, "Fine-tune anyway") {
+                        // test hook: the autopilot fine-tunes until a touch is asked for
+                        let press = self.guided.autopilot
+                            && m == Mirror::Primary
+                            && std::env::var("BRIGHTCAL_GUIDED_FINE").is_ok()
+                            && !self.guided.session.log.iter().any(|e| g::is_touch(e.turns));
+                        self.guided.step_ok &= !press;
+                        if theme::link(ui, "Fine-tune anyway") || (press && self.auto_go()) {
                             self.guided.adj.fine_tune = true;
                             self.guided.adj.note = None;
                         }
                         return;
                     }
-                    let fine_steps = g::is_fine(mag(v), tol, fine);
-                    let mut plan = g::solve(&vectors, v, MAX_STEP_TURN, fine_steps);
-                    // one screw at a time, so each move can be checked on its own
-                    g::one_screw(&vectors, v, &mut plan);
+                    // one screw at a time, so each move can be checked on its own;
+                    // under 1/16 turn it becomes "just a touch"
+                    let plan = g::next_move(&vectors, v, MAX_STEP_TURN, tol, fine);
+                    self.guided.adj.hint = plan.moves.first().filter(|mv| g::is_touch(mv.turns)).map(|_| {
+                        format!(
+                            "{:.1} px is about as close as a 1/16 turn can get, so just nudge the screw. The app measures what it did.",
+                            mag(v)
+                        )
+                    });
                     if plan.moves.is_empty() {
                         // say so where it stays visible, instead of flashing for one frame
-                        self.guided.adj.note = Some(format!(
-                            "{:.1} px is as close as this screw step allows (smallest turn {}).{}",
-                            mag(v),
-                            if fine_steps { "1/16" } else { "1/8" },
-                            if mag(v) > tol { " Redo \"Learn the screws\" for this mirror, or use Continue anyway." } else { "" }
-                        ));
+                        self.guided.adj.note = Some(format!("{:.1} px: nothing left to adjust.", mag(v)));
                         self.guided.adj.fine_tune = false;
                         if mag(v) <= tol {
                             self.guided.step_ok = true;
@@ -2163,6 +2268,9 @@ impl App {
                     .collect();
                 instruction(ui, lines.join("\n"));
                 ui.label(RichText::new(format!("Clockwise as {}", g::viewpoint(m))).size(13.5).color(theme::muted()));
+                if let Some(h) = &self.guided.adj.hint {
+                    ui.label(RichText::new(h).size(13.5).color(theme::muted()));
+                }
                 let before = self.guided.adj.before.unwrap_or((0.0, 0.0));
                 let shift = mag((plan.predicted.0 - before.0, plan.predicted.1 - before.1));
                 ui.label(
@@ -2181,6 +2289,11 @@ impl App {
                     self.guided.adj.phase = AdjPhase::Measure;
                     self.guided.reset_settle(slot);
                 }
+                if mag(before) <= tol && theme::link(ui, "Good enough, leave it") {
+                    // already in tolerance: back out of fine-tuning
+                    self.guided.adj.fine_tune = false;
+                    self.guided.adj.phase = AdjPhase::Measure;
+                }
                 self.diagram(ui, m, first.map(|mv| mv.screw), first.map(|mv| mv.turns.signum()).unwrap_or(0.0), false);
                 if done {
                     self.guided.adj.log_from = self.guided.session.log.len();
@@ -2191,6 +2304,7 @@ impl App {
                         self.log_turn(m, &label, mv.turns, "collimation", before);
                         if let Some(e) = self.guided.session.log.last_mut() {
                             e.expected = exp;
+                            e.pass = self.guided.adj.pass;
                         }
                     }
                     self.guided.adj.phase = AdjPhase::After;
@@ -2205,7 +2319,8 @@ impl App {
                     let before = self.guided.adj.before.unwrap_or(v);
                     let observed = (v.0 - before.0, v.1 - before.1);
                     let predicted = (plan.predicted.0 - before.0, plan.predicted.1 - before.1);
-                    self.guided.adj.note = g::check_prediction(predicted, observed);
+                    let touch = plan.moves.first().map(|mv| g::is_touch(mv.turns)).unwrap_or(false);
+                    self.guided.adj.note = if touch { g::check_touch(predicted, observed) } else { g::check_prediction(predicted, observed) };
                     let (om, pm) = (mag(observed), mag(predicted));
                     let as_expected = self.guided.adj.note.is_none();
                     let mv = plan.moves[0];
@@ -2214,7 +2329,7 @@ impl App {
                             "{} {}: the image moved {om:.1} px (expected {pm:.1} px){}. Now {:.1} px off.",
                             lay.mirror(m).screws[mv.screw].label,
                             g::fraction(mv.turns),
-                            if as_expected { ", as expected" } else { "" },
+                            if as_expected && !touch { ", as expected" } else { "" },
                             mag(v)
                         ),
                         as_expected,
@@ -2231,7 +2346,9 @@ impl App {
                     }
                     let a = &mut self.guided.adj;
                     a.steps += 1;
-                    if mag(v) > 0.85 * mag(before) {
+                    if touch {
+                        // a touch near the limit says nothing about the map
+                    } else if mag(v) > 0.85 * mag(before) {
                         a.stalls += 1;
                     } else {
                         a.stalls = 0;
@@ -2409,7 +2526,7 @@ impl App {
         let tol = self.tolerances();
         let now = self.guided.now();
         let names = if rc {
-            ["", "Secondary (faces the camera)", "Primary aim (rough)"]
+            ["", "Secondary (faces the camera)", "Primary aim"]
         } else {
             ["Secondary position", "Secondary tilt", "Primary tilt"]
         };
@@ -2438,18 +2555,15 @@ impl App {
         for &i in &rows {
             // the secondary's centring is information only (never adjusted)
             let info = i == SP;
-            // RC: the primary aim is a rough setting, not a pass/fail
-            let rough = rc && i == PT;
             let (txt, col) = match vals[i] {
                 Some(v) if info => (format!("{:.1} px", mag(v)), if mag(v) > 3.0 * tols[i] { theme::warn() } else { theme::muted() }),
-                Some(v) if rough => (format!("{:.1} px", mag(v)), if mag(v) <= tols[i] { theme::good() } else { theme::warn() }),
                 Some(v) if mag(v) <= tols[i] => (format!("{:.1} px", mag(v)), theme::good()),
                 Some(v) => {
                     all = false;
                     (format!("{:.1} px", mag(v)), theme::bad())
                 }
                 None => {
-                    all &= info || rough;
+                    all &= info;
                     ("not seen".to_string(), theme::warn())
                 }
             };
@@ -2460,8 +2574,6 @@ impl App {
                         ui.label(RichText::new(names[i]).strong());
                         let sub = if info {
                             "information only".to_string()
-                        } else if rough {
-                            format!("rough, inside {:.1} px (provisional)", tols[i])
                         } else if rc {
                             format!("target: inside {:.1} px (provisional)", tols[i])
                         } else {
@@ -2474,10 +2586,8 @@ impl App {
                             if ui.add(egui::Button::new(RichText::new("INFO  ?").color(col).strong().size(13.5)).corner_radius(egui::CornerRadius::same(20))).on_hover_text("What does this mean?").clicked() {
                                 self.guided.show_sec_info = true;
                             }
-                        } else if rough {
-                            theme::pill(ui, col, if col == theme::good() { "ROUGH OK" } else { "ROUGH" });
                         } else {
-                            theme::pill(ui, col, if col == theme::good() { "PASS" } else { "FIX" });
+                            theme::pill(ui, col, if col == theme::good() { "PASS" } else { "FAIL" });
                         }
                         ui.label(RichText::new(txt).size(22.0).strong().color(col));
                     });
@@ -2496,7 +2606,7 @@ impl App {
                 );
             }
             ui.label(
-                RichText::new("The primary is set roughly here. Finish it on a defocused star: the secondary's shadow centred in the out-of-focus star.")
+                RichText::new("On a GSO-style RC the camera can only set the primary roughly, so a star has the last word (next step).")
                     .small()
                     .color(theme::muted()),
             );
@@ -2511,7 +2621,7 @@ impl App {
         }
         let summary = if rc {
             format!(
-                "{} — secondary {:.1}/{:.1} px, primary aim (rough) {:.1}/{:.1} px",
+                "{} — secondary {:.1}/{:.1} px, primary aim {:.1}/{:.1} px",
                 if all { "PASS" } else { "FAIL" },
                 vals[1].map(mag).unwrap_or(f32::NAN),
                 tols[1],
@@ -2535,7 +2645,7 @@ impl App {
                 ui,
                 theme::good(),
                 if rc {
-                    "Secondary within tolerance and primary roughly set. Save a snapshot, then finish the primary on a star."
+                    "Both mirrors within tolerance. Save a snapshot, then finish on a star."
                 } else {
                     "Collimated within tolerance. Save a snapshot for your records, then do a star test."
                 },
@@ -2586,10 +2696,10 @@ impl App {
         ui.label("The camera check is done. The last word belongs to a star, on a steady night:");
         let rc_steps = [
             "Let the telescope cool to the outside temperature (30–60 min).",
-            "Centre a medium-bright star with your imaging camera and defocus a little: you see a ring with the secondary's shadow in it.",
-            "If the shadow sits off-centre, touch up the PRIMARY only, a tiny bit at a time, re-centring the star after each touch. \
-             Leave the secondary alone: the camera set it by autocollimation.",
-            "Then check stars in the corners: they should look alike.",
+            "Defocus a star in the CENTRE of the field. Adjust the PRIMARY until its rings, and the secondary's shadow, are concentric. \
+             Use 1/16 turn or less at a time, and re-centre the star after each touch.",
+            "Then check stars in the CORNERS. If they are unequal, balance them with small SECONDARY adjustments, also 1/16 turn or less.",
+            "Changing one upsets the other a little: go back and forth if needed. If the stars already look good, change nothing.",
         ];
         let newt_steps = [
             "Let the telescope cool to the outside temperature (30–60 min).",
@@ -2602,7 +2712,7 @@ impl App {
             ui.label(format!("•  {t}"));
         }
         if self.rc() {
-            ui.label(RichText::new("A guided star test is planned for a later version.").small().color(theme::muted()));
+            ui.label(RichText::new("A guided star test is planned for a future version.").small().color(theme::muted()));
         }
         if let Some(v) = &self.guided.session.verified {
             ui.label(RichText::new(format!("Final check: {v}")).small());
@@ -2726,12 +2836,6 @@ impl App {
                 pen.line(base, tip, 3.0, col);
                 pen.dot(tip.0, tip.1, 5.0, col);
                 pen.dot(base.0, base.1, 3.0, [255, 255, 255, 255]);
-            }
-            // the camera's reflection when it came from the spot finder
-            if roles.target <= 0.0 {
-                if let Some(sp) = &self.spot {
-                    pen.circle(sp.c.x, sp.c.y, sp.c.r, 2.0, [255, 80, 255, 240]);
-                }
             }
             return;
         }

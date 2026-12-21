@@ -61,14 +61,18 @@ struct Tracked {
     miss: u32,
 }
 
+/// How many detections the automatic zoom follows after a camera (or its
+/// picture size) changes: the first few may not have the outer ring yet.
+const AUTO_ZOOM: u8 = 8;
+
 struct View {
     zoom: f32,
     center: (f32, f32),
     fit: bool,
     /// Size of the image area on screen (for zoom-to-scope).
     size: Vec2,
-    /// Zoom to the scope once the first detection arrives.
-    auto_pending: bool,
+    /// Detections left in which the view still zooms to the scope by itself.
+    auto_left: u8,
 }
 
 pub struct App {
@@ -135,7 +139,7 @@ impl App {
             tracked: Vec::new(),
             spot: None,
             det_ms: 0.0,
-            view: View { zoom: 1.0, center: (0.0, 0.0), fit: true, size: Vec2::new(1000.0, 800.0), auto_pending: true },
+            view: View { zoom: 1.0, center: (0.0, 0.0), fit: true, size: Vec2::new(1000.0, 800.0), auto_left: AUTO_ZOOM },
             ae_next: Instant::now(),
             tool: Tool::Pan,
             drag_start: None,
@@ -225,7 +229,7 @@ impl App {
                 self.tracked.clear();
                 self.spot = None;
                 self.view.fit = true;
-                self.view.auto_pending = true;
+                self.view.auto_left = AUTO_ZOOM;
                 self.ae_next = Instant::now() + Duration::from_millis(500);
                 if self.s.scope_ae {
                     self.disable_camera_ae();
@@ -275,6 +279,15 @@ impl App {
         }
         if let (Some(f), false) = (frame, self.frozen) {
             let p = self.proc.process(&f, &self.s.proc);
+            // another picture size (plain/realistic simulator, binning): the old
+            // rings and zoom don't apply
+            if self.last.as_ref().map(|l| (l.w, l.h) != (p.w, p.h)).unwrap_or(false) {
+                self.tracked.clear();
+                self.spot = None;
+                self.view.fit = true;
+                self.view.auto_left = AUTO_ZOOM;
+                self.guided.ring_votes_reset();
+            }
             let img = egui::ColorImage::from_rgb([p.w, p.h], &p.rgb);
             match &mut self.tex {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
@@ -312,14 +325,9 @@ impl App {
         if let Some(r) = self.detector.take() {
             self.merge_detection(r);
             self.det_new = true;
-            if self.view.auto_pending {
-                let h = self.last.as_ref().map(|p| p.h as f32).unwrap_or(960.0);
-                if let Some(c) = self.tracked.first().map(|t| t.c) {
-                    self.view.auto_pending = false;
-                    if c.r < 0.3 * h {
-                        self.zoom_to_scope();
-                    }
-                }
+            if self.view.auto_left > 0 && !self.tracked.is_empty() {
+                self.view.auto_left -= 1;
+                self.zoom_to_scope();
             }
         }
         if !self.s.detect.enabled {
@@ -403,8 +411,8 @@ impl App {
             return;
         };
         self.view.fit = false;
-        // Frame the scope with room around it, even if only an inner ring was found.
-        let span = (2.6 * c.r).max(320.0);
+        // Fill the view with the scope, with a little room around it.
+        let span = zoom_span(c.r);
         self.view.zoom = (self.view.size.x.min(self.view.size.y) / span).clamp(0.1, 40.0);
         self.view.center = (c.x, c.y);
     }
@@ -644,7 +652,9 @@ impl App {
             if !has_ascom {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Astronomy cameras (ZWO, QHY, Player One, ToupTek...) need the ASCOM Platform and the maker's ASCOM driver:").small());
-                    ui.hyperlink_to(RichText::new("ascom-standards.org").small(), crate::ascom::ASCOM_URL);
+                    if ui.link(RichText::new("ascom-standards.org").small()).clicked() {
+                        crate::help::open_url(crate::ascom::ASCOM_URL);
+                    }
                 });
             }
         }
@@ -1127,6 +1137,10 @@ impl App {
         }
         if resp.double_clicked() {
             self.view.fit = true;
+        }
+        if pan || resp.double_clicked() || resp.hover_pos().is_some() && ui.input(|i| i.smooth_scroll_delta.y != 0.0) {
+            // the view is the user's now
+            self.view.auto_left = 0;
         }
         // tools
         let ptr = resp.interact_pointer_pos().map(|s| to_img(&self.view, s));
@@ -1617,6 +1631,9 @@ impl App {
                 ui.label(RichText::new(self.guided.session.step.title()).color(theme::muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let adv = self.advanced_open;
+                    if ui.selectable_label(self.guided.show_help, RichText::new("Help").size(14.5)).on_hover_text("Articles and manuals on collimation and drivers").clicked() {
+                        self.guided.show_help = !self.guided.show_help;
+                    }
                     if ui.selectable_label(adv, RichText::new("Advanced").size(14.5)).clicked() {
                         self.advanced_open = !adv;
                     }
@@ -1679,6 +1696,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.report_window(&ctx);
         self.sec_info_window(&ctx);
+        crate::help::window(&ctx, &mut self.guided.show_help);
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let full = ui.available_rect_before_wrap();
             let card_w = 440.0f32.min(full.width() * 0.5);
@@ -1701,6 +1719,26 @@ impl App {
                 self.image_view(ui);
             });
         });
+    }
+}
+
+/// Image px across the view so a scope of radius `r` fills it.
+fn zoom_span(r: f32) -> f32 {
+    (2.25 * r).max(160.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scope_fills_the_view_in_every_simulator() {
+        // the outer ring takes most of the view, whatever its size in the frame:
+        // plain (442 px of 960) and realistic (135-170 px of 1096)
+        for r in [442.0f32, 170.0, 150.0, 135.0] {
+            let share = 2.0 * r / zoom_span(r);
+            assert!((0.85..0.95).contains(&share), "r {r}: {share}");
+        }
     }
 }
 

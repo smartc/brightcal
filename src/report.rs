@@ -70,6 +70,8 @@ pub struct ReportData {
     pub decentre_mm: f32,
     pub target_shadow: bool,
     pub log: Vec<TurnEntry>,
+    /// Every adjustment pass, in order (going back to a mirror is a new one).
+    pub passes: Vec<crate::guided::Pass>,
     pub before: Option<Img>,
     pub after: Option<Img>,
 }
@@ -213,7 +215,7 @@ pub fn layout(d: &ReportData) -> (Vec<Page>, Vec<Img>) {
         None => pen.kv("Focuser axis", "not measured"),
     }
     if rc {
-        pen.kv("Limits", "provisional for RC telescopes: secondary 2 %, primary aim 4 % of the secondary's radius");
+        pen.kv("Limits", "provisional: secondary 2 %, primary aim 4 % of the secondary's radius");
     } else {
         pen.kv(
             "Primary limit",
@@ -232,7 +234,7 @@ pub fn layout(d: &ReportData) -> (Vec<Page>, Vec<Img>) {
     }
     pen.y += 6.0;
     let names = if rc {
-        ["", "Secondary (faces the camera)", "Primary aim (rough)"]
+        ["", "Secondary (faces the camera)", "Primary aim"]
     } else {
         ["Secondary centring (information)", "Secondary tilt", "Primary tilt"]
     };
@@ -244,9 +246,8 @@ pub fn layout(d: &ReportData) -> (Vec<Page>, Vec<Img>) {
         pen.text(cols[3], pen.y, 10.0, false, MUTED, &format!("{:.1} px", d.tol[i]));
         let (txt, col) = match d.fin[i] {
             _ if i == 0 => ("INFO", MUTED),
-            Some(v) if rc && i == 2 => (if mag(v) <= d.tol[i] { "ROUGH OK" } else { "ROUGH" }, if mag(v) <= d.tol[i] { GOOD } else { MUTED }),
             Some(v) if mag(v) <= d.tol[i] => ("PASS", GOOD),
-            Some(_) => ("FIX", BAD),
+            Some(_) => ("FAIL", BAD),
             None => ("not seen", BAD),
         };
         pen.text(cols[4], pen.y, 10.0, true, col, txt);
@@ -265,6 +266,28 @@ pub fn layout(d: &ReportData) -> (Vec<Page>, Vec<Img>) {
         },
     );
     pen.y += 4.0;
+
+    // every pass, so going back to a mirror is plain to see on page 1
+    if !d.passes.is_empty() {
+        pen.heading("Adjustments, in order");
+        let c = [MARGIN, MARGIN + 92.0, MARGIN + 122.0, MARGIN + 150.0];
+        for (i, h) in ["Pass", "Start", "End", "Moves"].iter().enumerate() {
+            pen.text(c[i], pen.y, 9.0, true, MUTED, h);
+        }
+        pen.y += 5.5;
+        for (k, p) in d.passes.iter().enumerate() {
+            pen.need(5.5, "BrightCAL collimation report (continued)");
+            let moves = d.log.iter().filter(|e| e.pass == k + 1).count();
+            let title = crate::guided::pass_title(d.scope.kind, &d.passes, &d.log, k + 1);
+            let px = |v: V2| format!("{:.1} px", mag(v));
+            let moves = if moves == 0 { "none needed".to_string() } else { moves.to_string() };
+            for (i, t) in [format!("{}. {title}", k + 1), px(p.start), px(p.end), moves].iter().enumerate() {
+                pen.text(c[i], pen.y, 9.5, false, INK, t);
+            }
+            pen.y += 5.0;
+        }
+        pen.y -= 1.0;
+    }
 
     // before / after pictures side by side
     let pics: Vec<(&str, &Option<Img>)> = vec![("Before (start of collimation)", &d.before), ("After (final check)", &d.after)];
@@ -309,7 +332,29 @@ pub fn layout(d: &ReportData) -> (Vec<Page>, Vec<Img>) {
             pen.y += 5.0;
         };
         head(&mut pen);
+        let mut section = String::new();
         for (n, e) in d.log.iter().enumerate() {
+            // a line above each group: the test turns, each pass, the locks
+            let s = if e.pass > 0 && e.pass <= d.passes.len() {
+                crate::guided::pass_title(d.scope.kind, &d.passes, &d.log, e.pass)
+            } else {
+                match e.purpose.as_str() {
+                    "collimation" => "Adjustments",
+                    "snug lock" => "Lock up",
+                    _ => "Learning the screws (test turns are undone)",
+                }
+                .to_string()
+            };
+            if s != section {
+                if pen.y + 11.0 > PAGE_H - MARGIN {
+                    pen.new_page("BrightCAL collimation report (continued)");
+                    head(&mut pen);
+                }
+                pen.y += 1.0;
+                pen.text(MARGIN, pen.y, 8.5, true, ACCENT, &s);
+                pen.y += 4.6;
+                section = s;
+            }
             if pen.y + 5.0 > PAGE_H - MARGIN {
                 pen.new_page("BrightCAL collimation report (continued)");
                 head(&mut pen);
@@ -567,11 +612,74 @@ mod tests {
                     before: Some((10.0, 0.0)),
                     after: Some((6.0, 3.0)),
                     expected: Some(4.8),
+                    pass: 0,
                 })
                 .collect(),
+            passes: Vec::new(),
             before: Some(img.clone()),
             after: Some(img),
         }
+    }
+
+    #[test]
+    fn report_shows_every_pass() {
+        use crate::guided::{begin_pass, ScopeInfo};
+        let mut d = sample(0);
+        d.scope = ScopeInfo::default();
+        let entry = |m, screw: &str, turns, purpose: &str, pass| TurnEntry {
+            when: "20261221_133000Z".into(),
+            mirror: m,
+            screw: screw.into(),
+            turns,
+            purpose: purpose.into(),
+            before: None,
+            after: None,
+            expected: None,
+            pass,
+        };
+        let (s, p) = (Mirror::Secondary, Mirror::Primary);
+        // screws learned; secondary; primary; back to the secondary, which had
+        // moved; primary again (nothing to do); locks; primary touched up
+        for _ in 0..12 {
+            d.log.push(entry(s, "X", 0.125, "knob-map test", 0));
+        }
+        let go = |d: &mut ReportData, m, from: f32, to: f32, screws: &[&str]| {
+            let n = begin_pass(&mut d.passes, &d.log, m, (from, 0.0));
+            for sc in screws {
+                d.log.push(entry(m, sc, 0.25, "collimation", n));
+            }
+            d.passes[n - 1].end = (to, 0.0);
+        };
+        go(&mut d, s, 15.2, 0.9, &["X", "Y"]);
+        go(&mut d, p, 11.7, 1.6, &["C"]);
+        go(&mut d, s, 3.2, 0.3, &["Z"]);
+        go(&mut d, p, 1.8, 1.8, &[]);
+        d.log.push(entry(p, "A lock", 0.0, "snug lock", 0));
+        go(&mut d, p, 2.9, 0.4, &["B"]);
+        assert_eq!(d.passes.len(), 5);
+        // carrying on with the same mirror is not another pass
+        assert_eq!(begin_pass(&mut d.passes.clone(), &d.log, p, (0.4, 0.0)), 5);
+
+        let (pages, _) = layout(&d);
+        let texts = |k: usize| -> Vec<String> { pages[k].ops.iter().filter_map(|o| if let Op::Text { text, .. } = o { Some(text.clone()) } else { None }).collect() };
+        let first = texts(0);
+        for want in [
+            "1. Secondary tilt",
+            "2. Primary aim",
+            "3. Secondary tilt, pass 2 (after primary aim)",
+            "4. Primary aim, pass 2 (after secondary tilt)",
+            "5. Primary aim, pass 3 (after locking)",
+            "none needed",
+            "15.2 px",
+            "3.2 px",
+        ] {
+            assert!(first.iter().any(|t| t == want), "missing {want:?} on page 1: {first:?}");
+        }
+        // the moves of both secondary passes are in the log, each under its title
+        let all: Vec<String> = (0..pages.len()).flat_map(texts).collect();
+        let at = |w: &str| all.iter().rposition(|t| t == w).unwrap_or_else(|| panic!("missing {w:?}"));
+        let (one, two) = (at("Secondary tilt"), at("Secondary tilt, pass 2 (after primary aim)"));
+        assert!(one < at("S Y") && at("S Y") < at("P C") && at("P C") < two && two < at("S Z"), "{all:?}");
     }
 
     #[test]
@@ -584,7 +692,7 @@ mod tests {
             .iter()
             .filter_map(|o| if let Op::Text { text, .. } = o { Some(text.clone()) } else { None })
             .collect();
-        for want in ["Bright", "CAL", "Collimation report", "Primary tilt", "PASS", "FIX", "INFO", "Turn log", "1/8 ccw", "5.0 px", "4.8 px", "Before (start of collimation)", "f/7.9"] {
+        for want in ["Bright", "CAL", "Collimation report", "Primary tilt", "PASS", "FAIL", "INFO", "Turn log", "1/8 ccw", "5.0 px", "4.8 px", "Before (start of collimation)", "f/7.9"] {
             assert!(texts.iter().any(|t| t.contains(want)), "missing {want:?} in {texts:?}");
         }
         // a long turn log flows onto more pages, each numbered
