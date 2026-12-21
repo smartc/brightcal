@@ -1,0 +1,50 @@
+[package]
+name = "brightcal"
+version = "0.0.1"
+edition = "2021"
+build = "build.rs"
+license = "GPL-3.0-only"
+description = "BrightCAL: guided electronic collimation for Newtonian telescopes (ASCOM and USB cameras)"
+
+[[bin]]
+name = "BrightCAL"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "persistence"] }
+egui = "0.38"
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+rfd = "0.18"
+dirs = "6"
+
+# Windows APIs: ASCOM cameras (COM) and USB (UVC) cameras (Media Foundation).
+# `cargo build --no-default-features` leaves out UVC support
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Registry",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_DirectShow",
+    "Win32_Media_KernelStreaming",
+] }
+
+[features]
+default = ["uvc"]
+uvc = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
