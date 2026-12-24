@@ -19,7 +19,7 @@ BrightCAL is guided electronic collimation software for **Ritchey-Chretien teles
 
 ## Guided Mode
 
-Guided Mode is the home screen: a slim top bar (step progress, camera status, **Night** for a red display, **Advanced**), the live view, and one step card on the right with a single main button. **Advanced** opens a drawer with snapshots, the step list, the turn log, every manual panel and *Switch to manual mode* (the classic window, which has a **Guided mode** button to come back). Screenshots of each step are in `docs/ui/`. Everything is saved as you go to `guided_session.json` next to the settings, and the app offers to resume an unfinished session. Starting a new one keeps the old file under a dated name.
+The app opens on a choice: **Bench collimation** (this section) or **Star test** (below). Guided Mode has a slim top bar (step progress, camera status, **Night** for a red display, **Advanced**), the live view, and one step card on the right with a single main button. **Advanced** opens a drawer with snapshots, the step list, the turn log, every manual panel and *Switch to manual mode* (the classic window, which has a **Guided mode** button to come back). Screenshots of each step are in `docs/ui/`. Everything is saved as you go to `guided_session.json` next to the settings, and the app offers to resume an unfinished session. Starting a new one keeps the old file under a dated name.
 
 **Calibration**
 
@@ -36,7 +36,21 @@ Guided Mode is the home screen: a slim top bar (step progress, camera status, **
 8. **Secondary tilt** and 9. **Primary tilt** (RC: **Primary aim (rough)**): the app turns the settled reading into instructions from the knob map, e.g. *Turn B 1/8 turn clockwise (seen from the BACK of the tube)*. One screw per move, always 1/8, 1/4 or 1/2 turn (1/16 is used only when fine-tuning: within about twice the tolerance, or after *Fine-tune anyway*); bigger corrections take several moves. When even 1/16 would overshoot it asks for *just a touch, less than 1/16 turn*, so you can always go on, and judges it only by what the image does. Each move comes with the screw highlighted on the diagram and the expected image movement. After you press *Done, I turned it* it waits for the image to settle, reports how far the image moved against what it predicted, refines the map, and warns if the screws stop behaving like the map.
 10. **Lock up**: snug all the lock screws together, a little on each in turn, while the app watches. It warns live if the image moves more than 1.5 px, and offers to retry or re-adjust.
 11. **Final check**: settled single-frame readings against the tolerances. PASS or FAIL for each mirror. RC: the limits are provisional, and annulus evenness is information. Newtonian: secondary centring as information. Then a snapshot and the report.
-12. **Star test** reminder. RC: adjust the primary on a defocused star in the centre of the field, then balance the corners with small secondary adjustments, going back and forth if needed. (A guided star test is planned.)
+12. **Star test** reminder. RC: adjust the primary on a defocused star in the centre of the field, then balance the corners with small secondary adjustments, going back and forth if needed. *Do the guided star test* opens the star test below.
+
+## Star test (new, tried on the simulator only)
+
+Finishes the collimation of a Ritchey-Chretien on a real star with the imaging camera. All equipment is reached through ASCOM: camera (needed), focuser, mount, filter wheel and rotator (optional). *Practise with BrightCAL's simulator* runs the whole thing on a made-up sky.
+
+1. **Equipment**: choose the drivers and connect.
+2. **Find and defocus a star**: pick a well-placed bright star. The mount goes there, the filter is set (red if there is one), the star is centred and defocused to a ring about 100 px wide.
+3. **Learn the screws**: loosen the primary's locks. The star is measured on both sides of focus once: the part of the shadow's offset that flips is the telescope's own and is taken out of the readings, the part that stays is coma. Then A, B and C get a 1/16 test turn each.
+4. **Centre star**: one screw at a time, at most 1/8 turn, until the secondary's shadow is centred within 3 % of the star's radius. After *Done, I turned it* the mount brings the star back to the middle and the focuser restores its size before measuring.
+5. **Lock the primary** and check that nothing moved.
+6. **Corner stars**: stars all over the frame are measured for stretch. The symmetric part is normal for an RC; the part that differs between opposite corners is taken out with the secondary, to within 5 %. Never the centre bolt.
+7. **Final check**: the centre star again, the other side of focus, and a PDF report.
+
+The limits are provisional. An off-axis guider cannot guide on defocused stars: stop guiding, the app re-centres the star itself. `BrightCAL.exe --selftest-star [seed]` runs the whole test on the simulator without a window.
 
 **Clockwise** is always as seen by someone looking at that screw from its own end of the tube: from behind the primary for A/B/C, from the front for X/Y/Z. The same physical twist is therefore "clockwise" at one end and "counter-clockwise" at the other.
 
@@ -120,7 +134,7 @@ Published articles and manuals, also behind **Help** in the app:
 
 ## Roadmap
 
-- Guided star test: finish on a star with the imaging camera.
+- Star test tried on a real telescope, and for telescopes other than RCs.
 - Newtonian mode tested on a real telescope.
 
 ## Collimating with it (manual mode)

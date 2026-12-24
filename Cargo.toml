@@ -1,6 +1,6 @@
 [package]
 name = "brightcal"
-version = "0.0.2"
+version = "0.0.3-test"
 edition = "2021"
 build = "build.rs"
 license = "GPL-3.0-only"
@@ -19,6 +19,10 @@ serde_json = "1"
 png = "0.18"
 rfd = "0.18"
 dirs = "6"
+
+# Linux windows need a display backend (used for development and tests)
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11"] }
 
 # Windows APIs: ASCOM cameras (COM) and USB (UVC) cameras (Media Foundation).
 # `cargo build --no-default-features` leaves out UVC support

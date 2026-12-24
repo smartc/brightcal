@@ -15,10 +15,16 @@ mod logo;
 mod overlay;
 mod raster;
 mod report;
+mod rig;
 mod settings;
 mod sim;
 mod sim_real;
 mod source;
+mod star;
+mod star_engine;
+mod star_flow;
+mod star_sim;
+mod star_ui;
 mod theme;
 mod twopos;
 #[cfg(all(windows, feature = "uvc"))]
@@ -76,6 +82,12 @@ fn main() -> eframe::Result {
         let rc = !args.iter().any(|a| a == "--newtonian");
         let ok = guided_selftest::run(report.as_deref(), realistic.then_some(seed), rc);
         std::process::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(i) = args.iter().position(|a| a == "--selftest-star") {
+        let seed = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(11);
+        let r = star_flow::selftest(seed, args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(0.0), args.iter().any(|a| a == "--secondary-first"), &mut |s| println!("{s}"));
+        println!("{}", match &r { Ok(()) => "PASS".into(), Err(e) => format!("FAIL: {e}") });
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--selftest2pos") {
         selftest_twopos();

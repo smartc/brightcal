@@ -1,0 +1,680 @@
+//! Star test, the thinking part: which step comes next, which screw to turn,
+//! and whether a turn did what was expected. No drawing here, so the whole
+//! thing can be run against the simulated sky.
+
+use crate::guided::{self as g, KnobMaps, KnobResponse, Pass, TurnEntry, V2};
+use crate::layouts::{Layout, Mirror};
+use crate::star::mag;
+use crate::star_engine::{Answer, Engine, Job, Learned, Reading, CENTRE_R};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Step {
+    #[default]
+    Equipment,
+    Find,
+    Learn,
+    Centre,
+    Lock,
+    Corners,
+    Check,
+}
+
+impl Step {
+    pub const ALL: [Step; 7] = [Step::Equipment, Step::Find, Step::Learn, Step::Centre, Step::Lock, Step::Corners, Step::Check];
+    pub fn number(self) -> usize {
+        Step::ALL.iter().position(|s| *s == self).unwrap() + 1
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Step::Equipment => "Equipment",
+            Step::Find => "Find and defocus a star",
+            Step::Learn => "Learn the screws",
+            Step::Centre => "Centre star",
+            Step::Lock => "Lock the primary",
+            Step::Corners => "Corner stars",
+            Step::Check => "Final check",
+        }
+    }
+}
+
+/// What is done with which mirror. Other telescope types get their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Recipe {
+    /// The mirror that centres the shadow in the middle of the field.
+    pub centre: Mirror,
+    /// The mirror that evens out the corners.
+    pub corners: Mirror,
+}
+
+pub const RC: Recipe = Recipe { centre: Mirror::Primary, corners: Mirror::Secondary };
+
+/// Limits, in percent of the star's size. Working values until enough real
+/// telescopes have been measured.
+pub const CENTRE_TOL: f32 = 3.0;
+pub const CORNER_TOL: f32 = 5.0;
+/// The most one step turns a screw: more could push the star out of the frame.
+const MAX_TURN: f32 = 0.125;
+const TEST_TURN: f32 = 1.0 / 16.0;
+const TEST_MAX: f32 = 0.25;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Session {
+    pub step: Step,
+    pub started: String,
+    pub updated: String,
+    pub camera: String,
+    pub star: String,
+    pub filter: String,
+    pub knobs: KnobMaps,
+    /// Layout and rotator angle the screw maps belong to.
+    pub maps_for: (String, Option<f64>),
+    pub log: Vec<TurnEntry>,
+    pub passes: Vec<Pass>,
+    /// Shadow offset that belongs to the telescope, not to the mirrors' aim:
+    /// it flips from one side of focus to the other. Taken out of readings.
+    pub own: Option<V2>,
+    pub start_centre: Option<V2>,
+    pub start_corners: Option<V2>,
+    pub centre: Option<Reading>,
+    pub corners: Option<Reading>,
+    pub corner_stars: usize,
+    /// Reading on the other side of focus at the final check.
+    pub other_side: Option<V2>,
+    pub learned: Learned,
+    /// Stretch of the centre star on this and the other side of focus.
+    pub stretch: [Option<V2>; 2],
+}
+
+pub fn path() -> PathBuf {
+    crate::settings::config_path().with_file_name("star_session.json")
+}
+
+impl Session {
+    pub fn load() -> Option<Session> {
+        serde_json::from_str(&std::fs::read_to_string(path()).ok()?).ok()
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let p = path();
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&p, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
+}
+
+/// A turn the person is asked to make.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub mirror: Mirror,
+    pub screw: usize,
+    pub label: String,
+    pub turns: f32,
+    /// Reading change expected (None while learning).
+    pub expected: Option<V2>,
+}
+
+/// Learning one screw: its index, the turning done so far and the reading before.
+#[derive(Clone, Copy, Debug)]
+struct Lesson {
+    screw: usize,
+    turned: f32,
+    from: Reading,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wait {
+    /// A job of the queue (find, defocus...).
+    Chore,
+    Read(Mirror),
+    /// The other side of focus.
+    Other,
+}
+
+pub struct Flow {
+    pub s: Session,
+    pub recipe: Recipe,
+    pub layout: Layout,
+    chores: VecDeque<Job>,
+    wait: Option<(u64, Wait)>,
+    last: Option<Wait>,
+    lesson: Option<Lesson>,
+    pub ask: Option<Ask>,
+    /// The latest settled reading of the mirror being worked on.
+    pub now: Option<(Mirror, Reading)>,
+    pub error: Option<String>,
+    pub warn: Option<String>,
+    /// The turn was confirmed and its reading is still to come.
+    turned: Option<(Ask, Option<V2>)>,
+    pub ready: bool,
+    pub dirty: bool,
+    pub stamp: fn() -> String,
+}
+
+impl Flow {
+    pub fn new(s: Session, layout: Layout, stamp: fn() -> String) -> Flow {
+        Flow {
+            s,
+            recipe: RC,
+            layout,
+            chores: VecDeque::new(),
+            wait: None,
+            last: None,
+            lesson: None,
+            ask: None,
+            now: None,
+            error: None,
+            warn: None,
+            turned: None,
+            ready: false,
+            dirty: false,
+            stamp,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.wait.is_some()
+    }
+    pub fn tol(&self, m: Mirror) -> f32 {
+        if m == self.recipe.centre { CENTRE_TOL } else { CORNER_TOL }
+    }
+    /// The mirror this step works on.
+    pub fn mirror(&self) -> Option<Mirror> {
+        match self.s.step {
+            Step::Learn | Step::Centre | Step::Lock => Some(self.recipe.centre),
+            Step::Corners => Some(self.recipe.corners),
+            _ => None,
+        }
+    }
+    /// Which screw is being learned: (number, of).
+    pub fn learning(&self) -> Option<(usize, usize)> {
+        let n = self.layout.mirror(self.mirror()?).screws.len();
+        self.lesson.map(|l| (l.screw + 1, n))
+    }
+    pub fn passed(&self) -> bool {
+        match (self.mirror(), &self.now) {
+            (Some(m), Some((n, r))) => *n == m && self.lesson.is_none() && mag(r.v) <= self.tol(m) && !self.unsure(),
+            _ => false,
+        }
+    }
+
+    /// The readings scatter so much that a turn would be a guess.
+    pub fn unsure(&self) -> bool {
+        match self.now {
+            Some((m, r)) => r.err > 0.4 * mag(r.v).max(self.tol(m)),
+            None => false,
+        }
+    }
+
+    /// Do some jobs, one after the other.
+    pub fn run(&mut self, e: &mut Engine, jobs: &[Job]) {
+        self.chores = jobs.iter().cloned().collect();
+        self.error = None;
+        self.next_chore(e);
+    }
+    fn next_chore(&mut self, e: &mut Engine) {
+        if let Some(j) = self.chores.pop_front() {
+            self.wait = Some((e.ask(j), Wait::Chore));
+        }
+    }
+    fn read(&mut self, e: &mut Engine, m: Mirror) {
+        self.error = None;
+        let j = if m == self.recipe.centre { Job::Measure } else { Job::Corners };
+        self.wait = Some((e.ask(j), Wait::Read(m)));
+    }
+    /// After an error: do the last thing again.
+    pub fn retry(&mut self, e: &mut Engine) {
+        self.error = None;
+        match self.last {
+            Some(Wait::Read(m)) => self.read(e, m),
+            Some(Wait::Other) => self.wait = Some((e.ask(Job::OtherSide), Wait::Other)),
+            _ => {}
+        }
+    }
+    pub fn can_retry(&self) -> bool {
+        matches!(self.last, Some(Wait::Read(_) | Wait::Other))
+    }
+
+    /// Go to a step and start what it needs.
+    pub fn goto(&mut self, step: Step, e: Option<&mut Engine>) {
+        self.s.step = step;
+        self.ask = None;
+        self.lesson = None;
+        self.turned = None;
+        self.error = None;
+        self.warn = None;
+        self.now = None;
+        self.last = None;
+        self.ready = false;
+        self.chores.clear();
+        self.wait = None;
+        self.dirty = true;
+        if let (Step::Centre | Step::Corners, Some(e)) = (step, e) {
+            self.begin(e);
+        }
+    }
+
+    /// Are these screws known, with the camera at this angle?
+    pub fn knows(&self, m: Mirror, angle: Option<f64>) -> bool {
+        let maps: Vec<KnobResponse> = self.s.knobs.get(m).iter().flatten().cloned().collect();
+        let turned = turned_since(self.s.maps_for.1, angle);
+        maps.len() == self.layout.mirror(m).screws.len() && !turned && self.s.maps_for.0 == self.layout.id && maps.iter().filter(|k| k.usable()).count() >= 2
+    }
+
+    /// Throw away what is known about a mirror's screws and learn them.
+    pub fn relearn(&mut self, e: &mut Engine, m: Mirror, angle: Option<f64>) {
+        // a rotator's reading wobbles a little: that is not a new angle
+        if self.s.maps_for.0 != self.layout.id || turned_since(self.s.maps_for.1, angle) {
+            self.s.knobs = KnobMaps::default();
+            self.s.maps_for = (self.layout.id.clone(), angle);
+        }
+        *self.s.knobs.get_mut(m) = vec![None; self.layout.mirror(m).screws.len()];
+        self.lesson = Some(Lesson { screw: 0, turned: 0.0, from: Reading::default() });
+        self.ask = None;
+        self.ready = true;
+        self.dirty = true;
+        self.start_reading(e, m);
+    }
+
+    /// Start working on this step's mirror with the screws already known.
+    pub fn begin(&mut self, e: &mut Engine) {
+        let Some(m) = self.mirror() else { return };
+        self.ready = true;
+        self.start_reading(e, m);
+    }
+
+    fn start_reading(&mut self, e: &mut Engine, m: Mirror) {
+        // once per star test, see how much of the shadow's offset is the
+        // telescope's own (needs a focuser to go through focus)
+        if m == self.recipe.centre && self.s.own.is_none() && e.device(crate::rig::Kind::Focuser).is_some() {
+            self.chores.clear();
+            self.now = None;
+            self.wait = Some((e.ask(Job::Measure), Wait::Other));
+        } else {
+            self.read(e, m);
+        }
+    }
+
+    /// The person made the turn that was asked for.
+    pub fn confirm(&mut self, e: &mut Engine) {
+        let Some(a) = self.ask.take() else { return };
+        let before = self.now.map(|n| n.1.v);
+        let m = a.mirror;
+        self.warn = None;
+        self.turned = Some((a, before));
+        self.read(e, m);
+    }
+
+    /// Look again without a turn.
+    pub fn again(&mut self, e: &mut Engine) {
+        if let Some(m) = self.mirror() {
+            self.read(e, m);
+        }
+    }
+
+    pub fn stop(&mut self, e: &Engine) {
+        self.chores.clear();
+        e.stop();
+    }
+
+    pub fn check_other_side(&mut self, e: &mut Engine) {
+        self.error = None;
+        self.wait = Some((e.ask(Job::OtherSide), Wait::Other));
+    }
+
+    /// Look at the centre star (final check).
+    pub fn check_centre(&mut self, e: &mut Engine) {
+        self.read(e, self.recipe.centre);
+    }
+
+    /// Collect finished work. Call often.
+    pub fn tick(&mut self, e: &mut Engine) {
+        let Some((id, w)) = self.wait else { return };
+        let Some(r) = e.answer(id) else { return };
+        self.wait = None;
+        self.last = Some(w);
+        self.dirty = true;
+        self.s.learned = *e.learned.lock().unwrap();
+        match (w, r) {
+            (_, Err(t)) => {
+                self.chores.clear();
+                self.error = Some(t);
+            }
+            (Wait::Chore, Ok(_)) => self.next_chore(e),
+            (Wait::Other, Ok(Answer::Reading(r))) => self.other(e, r),
+            (Wait::Read(m), Ok(Answer::Reading(mut r))) => {
+                let own = self.s.own.unwrap_or_default();
+                r.v = (r.v.0 - own.0, r.v.1 - own.1);
+                self.s.centre = Some(r);
+                self.s.start_centre.get_or_insert(r.v);
+                self.reading(m, r);
+            }
+            (Wait::Read(m), Ok(Answer::Corners(f))) => {
+                // half the difference between opposite corners, in percent
+                let r = Reading { v: f.tilt, err: f.rms, stretch: (0.0, 0.0) };
+                self.s.corner_stars = f.stars;
+                self.s.corners = Some(r);
+                self.s.start_corners.get_or_insert(r.v);
+                self.reading(m, r);
+            }
+            _ => {}
+        }
+    }
+
+    fn other(&mut self, e: &mut Engine, r: Reading) {
+        if self.s.step == Step::Check {
+            let own = self.s.own.unwrap_or_default();
+            // the telescope's own part has the other sign over there
+            self.s.other_side = Some((r.v.0 + own.0, r.v.1 + own.1));
+            return;
+        }
+        match self.now.take() {
+            None => {
+                // first this side, now the other
+                self.now = Some((self.recipe.centre, r));
+                self.wait = Some((e.ask(Job::OtherSide), Wait::Other));
+            }
+            Some((m, a)) => {
+                self.s.stretch = [Some(a.stretch), Some(r.stretch)];
+                self.s.own = Some(((a.v.0 - r.v.0) / 2.0, (a.v.1 - r.v.1) / 2.0));
+                crate::log::log(&format!("star: this side {:?}, other side {:?}, own offset {:?}", a.v, r.v, self.s.own));
+                self.read(e, m);
+            }
+        }
+    }
+
+    fn reading(&mut self, m: Mirror, r: Reading) {
+        let before = self.now.filter(|n| n.0 == m).map(|n| n.1);
+        let mut r = r;
+        if let (Some(b), None, None) = (before, &self.turned, &self.lesson) {
+            // measured again with nothing turned: both readings count
+            let (p, q) = (1.0 / (b.err * b.err + 0.05), 1.0 / (r.err * r.err + 0.05));
+            let mix = |x: f32, y: f32| (x * p + y * q) / (p + q);
+            let apart = mag((r.v.0 - b.v.0, r.v.1 - b.v.1));
+            if apart < 3.0 * (r.err + b.err) {
+                r = Reading { v: (mix(b.v.0, r.v.0), mix(b.v.1, r.v.1)), err: (1.0 / (p + q)).sqrt(), stretch: (mix(b.stretch.0, r.stretch.0), mix(b.stretch.1, r.stretch.1)) };
+                if m == self.recipe.centre {
+                    self.s.centre = Some(r);
+                } else {
+                    self.s.corners = Some(r);
+                }
+            }
+        }
+        self.now = Some((m, r));
+        if self.s.step == Step::Check || self.s.step == Step::Lock {
+            return;
+        }
+        let turned = self.turned.take();
+        if let Some((a, _)) = &turned {
+            let pass = if self.lesson.is_some() { 0 } else { self.s.passes.len() };
+            self.s.log.push(TurnEntry {
+                when: (self.stamp)(),
+                mirror: a.mirror,
+                screw: a.label.clone(),
+                turns: a.turns,
+                purpose: if self.lesson.is_some() { "learning" } else { "star test" }.into(),
+                before: before.map(|b| b.v),
+                after: Some(r.v),
+                expected: a.expected.map(mag),
+                pass,
+            });
+        }
+        if let Some(mut l) = self.lesson {
+            match &turned {
+                None => l.from = r,
+                Some((a, _)) => {
+                    l.turned += a.turns;
+                    let d = (r.v.0 - l.from.v.0, r.v.1 - l.from.v.1);
+                    // clearly more than the noise of the two readings
+                    let need = (3.0 * (r.err + l.from.err)).clamp(0.8, 6.0);
+                    if mag(d) >= need || l.turned >= TEST_MAX - 1e-3 {
+                        let k = g::knob_response(&a.label, l.from.v, r.v, l.turned);
+                        if !k.usable() {
+                            self.warn = Some(format!("{} hardly moved the star's shadow. Is its lock loose, and does the screw touch the mirror cell?", a.label));
+                        }
+                        self.s.knobs.get_mut(m)[l.screw] = Some(k);
+                        l = Lesson { screw: l.screw + 1, turned: 0.0, from: r };
+                    }
+                }
+            }
+            let screws = &self.layout.mirror(m).screws;
+            if l.screw < screws.len() {
+                self.lesson = Some(l);
+                self.ask = Some(Ask { mirror: m, screw: l.screw, label: screws[l.screw].label.clone(), turns: TEST_TURN, expected: None });
+                return;
+            }
+            self.lesson = None;
+            let maps: Vec<KnobResponse> = self.s.knobs.get(m).iter().flatten().cloned().collect();
+            if let Some(w) = g::check_map(&maps).into_iter().next() {
+                self.warn = Some(w);
+            }
+            if self.s.step == Step::Learn {
+                // carry on in the next step without another reading
+                self.s.step = Step::Centre;
+            }
+        } else if let (Some((a, _)), Some(b)) = (&turned, before) {
+            let seen = (r.v.0 - b.v.0, r.v.1 - b.v.1);
+            if let Some(x) = a.expected {
+                // only call it odd when it stands out from the noise
+                if mag((seen.0 - x.0, seen.1 - x.1)) > 3.0 * (r.err + b.err) {
+                    self.warn = if g::is_touch(a.turns) { g::check_touch(x, seen) } else { g::check_prediction(x, seen) }.map(|t| t.replace("The image", "The shadow"));
+                }
+            }
+            if let Some(k) = self.s.knobs.get_mut(m)[a.screw].as_mut() {
+                k.px_per_turn = g::refine(k.px_per_turn, a.turns, seen);
+            }
+        }
+        let n = g::begin_pass(&mut self.s.passes, &self.s.log, m, r.v);
+        self.s.passes[n - 1].end = r.v;
+        self.plan();
+    }
+
+    /// Work out the next turn, if one is needed.
+    pub fn plan(&mut self) {
+        self.ask = None;
+        let Some((m, r)) = self.now else { return };
+        if mag(r.v) <= self.tol(m) || self.unsure() {
+            return;
+        }
+        let map = self.s.knobs.vectors(m);
+        let p = g::next_move(&map, r.v, MAX_TURN, self.tol(m), true);
+        if let Some(mv) = p.moves.first() {
+            self.ask = Some(Ask {
+                mirror: m,
+                screw: mv.screw,
+                label: self.layout.mirror(m).screws[mv.screw].label.clone(),
+                turns: mv.turns,
+                expected: Some((p.predicted.0 - r.v.0, p.predicted.1 - r.v.1)),
+            });
+        }
+    }
+
+    /// A star that is clearly longer than wide, on average: what that means.
+    pub fn stretched(&self) -> Option<String> {
+        let [a, b] = self.s.stretch;
+        let a = a?;
+        let (n, b) = (mag(a), b?);
+        if n.max(mag(b)) < 12.0 {
+            return None;
+        }
+        let cos = (a.0 * b.0 + a.1 * b.1) / (n * mag(b)).max(1e-3);
+        Some(if cos < -0.5 && mag(b) > 0.4 * n {
+            format!("The averaged star is stretched by {n:.0} %, and the other way on the other side of focus. That is astigmatism, not the air: often the secondary's aim, else a pinched or tilted mirror. See if it shrinks after the corner step.")
+        } else if cos > 0.5 && mag(b) > 0.4 * n {
+            format!("The averaged star is stretched by {n:.0} % the same way on both sides of focus. That points to movement: wind, tracking or a cable, not the mirrors.")
+        } else {
+            format!("The averaged star is stretched by {n:.0} %, but not the same on both sides of focus. The air may be too unsteady tonight.")
+        })
+    }
+
+    /// The last turn on record, to undo by hand.
+    pub fn undo_last(&mut self, e: &mut Engine) -> Option<TurnEntry> {
+        let t = self.s.log.iter().rev().find(|t| t.turns != 0.0)?.clone();
+        self.s.log.push(TurnEntry { when: (self.stamp)(), turns: -t.turns, purpose: "undo".into(), before: None, after: None, expected: None, ..t.clone() });
+        self.turned = None;
+        if self.lesson.is_none() {
+            self.again(e);
+        }
+        Some(t)
+    }
+
+    /// The final numbers: (what, reading, limit).
+    pub fn results(&self) -> Vec<(&'static str, Option<f32>, f32)> {
+        vec![
+            ("Centre star", self.s.centre.map(|r| mag(r.v)), CENTRE_TOL),
+            ("Corners", self.s.corners.map(|r| mag(r.v)), CORNER_TOL),
+        ]
+    }
+    pub fn all_good(&self) -> bool {
+        self.results().iter().all(|(_, v, t)| v.map(|v| v <= *t).unwrap_or(false))
+    }
+}
+
+/// Has the camera been turned since the screws were learned?
+fn turned_since(then: Option<f64>, now: Option<f64>) -> bool {
+    match (then, now) {
+        (Some(a), Some(b)) => ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs() > 1.0,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// The usual way from a star on the sensor to a defocused, centred star.
+pub fn prepare_jobs(e: &Engine, filter: Option<usize>) -> Vec<Job> {
+    let mut v = Vec::new();
+    if let (Some(f), Some(_)) = (filter, e.device(crate::rig::Kind::FilterWheel)) {
+        v.push(Job::Filter(f));
+    }
+    v.push(Job::Find);
+    if e.device(crate::rig::Kind::Mount).is_some() {
+        v.push(Job::Centre);
+    }
+    if e.device(crate::rig::Kind::Focuser).is_some() {
+        v.push(Job::Defocus(CENTRE_R));
+    }
+    v
+}
+
+/// `--selftest-star [seed]` and the tests: the whole star test on the
+/// simulated sky, doing every turn that is asked for. Returns what happened.
+pub fn selftest(seed: u64, air: f32, secondary_first: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    use crate::rig::{Kind, SIM};
+    use crate::star_sim::World;
+    use std::sync::{Arc, Mutex};
+    let world = Arc::new(Mutex::new(World::new(seed)));
+    world.lock().unwrap().air = air;
+    let all: Vec<_> = Kind::ALL.iter().map(|k| (*k, SIM.to_string(), "Simulator".to_string())).collect();
+    let mut e = Engine::start(&all, Learned::default(), 1624.0, world.clone(), false, || {});
+    e.live.store(false, std::sync::atomic::Ordering::Relaxed);
+    let t0 = std::time::Instant::now();
+    while Kind::ALL.iter().skip(1).any(|k| e.state(*k).is_none()) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let lay = crate::layouts::builtin().remove(0);
+    let mut f = Flow::new(Session::default(), lay.clone(), || "20261222_000000Z".into());
+    let mut turns = 0;
+    let mut hand = seed;
+    let mut settle = |f: &mut Flow, e: &mut Engine, say: &mut dyn FnMut(String)| -> Result<(), String> {
+        // work through a step until it has nothing left to ask
+        loop {
+            while f.busy() {
+                f.tick(e);
+                if t0.elapsed().as_secs() > 600 {
+                    return Err("too slow".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if let Some(x) = &f.error {
+                return Err(x.clone());
+            }
+            if let Some((m, r)) = f.now {
+                say(format!("  {} {:.1} % ± {:.1}", m.name(), mag(r.v), r.err));
+            }
+            if f.unsure() && f.ask.is_none() && f.mirror().is_some() {
+                say("  too unsteady, measuring again".into());
+                turns += 1;
+                if turns > 60 {
+                    return Err("never steady".into());
+                }
+                f.again(e);
+                continue;
+            }
+            let Some(a) = f.ask.clone() else { return Ok(()) };
+            // nobody turns a screw by exactly 1/16
+            hand = hand.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let k = 0.85 + 0.3 * ((hand >> 40) as f32 / (1 << 24) as f32);
+            say(format!("{:?}: {}", f.s.step, g::turn_text(a.mirror, &a.label, a.turns)));
+            world.lock().unwrap().turn(a.mirror, a.screw, lay.mirror(a.mirror).screws.len(), a.turns * k);
+            turns += 1;
+            if turns > 60 {
+                return Err("did not get there in 60 turns".into());
+            }
+            f.confirm(e);
+        }
+    };
+    let t = world.lock().unwrap().target;
+    let mut jobs = vec![Job::GoTo { ra: t.0, dec: t.1 }];
+    jobs.extend(prepare_jobs(&e, Some(3)));
+    f.run(&mut e, &jobs);
+    settle(&mut f, &mut e, say)?;
+    if secondary_first {
+        f.goto(Step::Corners, None);
+        f.relearn(&mut e, Mirror::Secondary, Some(90.0));
+        settle(&mut f, &mut e, say)?;
+    }
+    f.goto(Step::Learn, None);
+    f.relearn(&mut e, Mirror::Primary, Some(90.0));
+    settle(&mut f, &mut e, say)?;
+    for round in 0..4 {
+        if f.s.step != Step::Centre {
+            f.goto(Step::Centre, Some(&mut e));
+            settle(&mut f, &mut e, say)?;
+        }
+        f.goto(Step::Lock, None);
+        f.goto(Step::Corners, None);
+        if f.knows(Mirror::Secondary, Some(90.0)) {
+            f.begin(&mut e);
+        } else {
+            f.relearn(&mut e, Mirror::Secondary, Some(90.0));
+        }
+        settle(&mut f, &mut e, say)?;
+        f.goto(Step::Check, None);
+        f.check_centre(&mut e);
+        settle(&mut f, &mut e, say)?;
+        say(format!("round {}: {:?}", round + 1, f.results()));
+        if f.all_good() {
+            break;
+        }
+    }
+    f.check_other_side(&mut e);
+    settle(&mut f, &mut e, say)?;
+    let w = world.lock().unwrap();
+    say(format!("{turns} turns, {:.0} s; left over: primary {:.2}, secondary {:.2} (started near 1)", t0.elapsed().as_secs_f32(), mag(w.primary), mag(w.secondary)));
+    if !f.all_good() {
+        return Err(format!("not collimated: {:?}", f.results()));
+    }
+    if mag(w.secondary) > 0.45 || w.coma_pct() > 5.0 {
+        return Err("the readings say good, the simulated telescope is not".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_whole_star_test_ends_collimated() {
+        let mut log = Vec::new();
+        let r = super::selftest(11, 0.0, false, &mut |s| log.push(s));
+        assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
+    }
+
+    #[test]
+    fn the_secondary_can_go_first() {
+        let mut log = Vec::new();
+        let r = super::selftest(5, 1.0, true, &mut |s| log.push(s));
+        assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
+    }
+}

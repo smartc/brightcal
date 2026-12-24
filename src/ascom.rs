@@ -103,7 +103,7 @@ pub fn convert(data: &[i32], nx: usize, ny: usize, planes: usize, max_adu: i32, 
 // Windows: registry, COM, worker
 // ---------------------------------------------------------------------------
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use super::*;
     use windows::core::{BSTR, GUID, HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -122,10 +122,19 @@ mod win {
 
     /// Installed ASCOM camera drivers: (ProgID, friendly name).
     pub fn drivers() -> Result<Vec<(String, String)>, String> {
+        drivers_of("Camera")
+    }
+
+    /// Installed ASCOM drivers of one device type ("Camera", "Focuser",
+    /// "FilterWheel", "Rotator", "Telescope").
+    pub fn drivers_of(kind: &str) -> Result<Vec<(String, String)>, String> {
         unsafe {
             let mut key = HKEY::default();
             // the ASCOM Profile lives in the 32-bit registry view
-            let r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(r"SOFTWARE\ASCOM\Camera Drivers"), None, KEY_READ | KEY_WOW64_32KEY, &mut key);
+            let r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(format!(r"SOFTWARE\ASCOM\{kind} Drivers")), None, KEY_READ | KEY_WOW64_32KEY, &mut key);
+            if r != ERROR_SUCCESS && kind != "Camera" {
+                return Ok(Vec::new()); // no driver of this type was ever installed
+            }
             if r != ERROR_SUCCESS {
                 return Err(format!("ASCOM Platform not found (install it from {ASCOM_URL}, then your camera maker's ASCOM driver)"));
             }
@@ -170,6 +179,12 @@ mod win {
         var(|x| {
             x.vt = VT_I4;
             x.Anonymous.lVal = i;
+        })
+    }
+    pub fn v_i16(i: i16) -> VARIANT {
+        var(|x| {
+            x.vt = VT_I2;
+            x.Anonymous.iVal = i;
         })
     }
     pub fn v_f64(f: f64) -> VARIANT {
@@ -258,6 +273,31 @@ mod win {
             let v = self.get(name)?;
             bool::try_from(&v).map_err(|e| format!("{name}: {e}"))
         }
+        /// A property that is a list of texts (FilterWheel.Names).
+        pub fn get_strings(&self, name: &str) -> Result<Vec<String>, String> {
+            let v = self.get(name)?;
+            unsafe {
+                let inner = &v.Anonymous.Anonymous;
+                if inner.vt.0 & VT_ARRAY.0 == 0 {
+                    return Err(format!("{name}: not a list"));
+                }
+                let sa = inner.Anonymous.parray;
+                if sa.is_null() || SafeArrayGetDim(sa) != 1 {
+                    return Err(format!("{name}: not a simple list"));
+                }
+                let n = (SafeArrayGetUBound(sa, 1).unwrap_or(-1) - SafeArrayGetLBound(sa, 1).unwrap_or(0) + 1).max(0) as usize;
+                let et = SafeArrayGetVartype(sa).map_err(|e| e.to_string())?;
+                let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+                SafeArrayAccessData(sa, &mut p).map_err(|e| e.to_string())?;
+                let out = match et {
+                    x if x == VT_BSTR => Ok(std::slice::from_raw_parts(p as *const BSTR, n).iter().map(|b| b.to_string()).collect()),
+                    x if x == VT_VARIANT => Ok(std::slice::from_raw_parts(p as *const VARIANT, n).iter().map(|v| v_string(v).unwrap_or_default()).collect()),
+                    other => Err(format!("{name}: unsupported list type {}", other.0)),
+                };
+                let _ = SafeArrayUnaccessData(sa);
+                out
+            }
+        }
         pub fn get_str(&self, name: &str) -> Result<String, String> {
             let v = self.get(name)?;
             v_string(&v).ok_or_else(|| format!("{name}: not text"))
@@ -307,12 +347,17 @@ mod win {
 
     /// Show the ASCOM Chooser for cameras; returns the chosen ProgID.
     pub fn choose(current: &str) -> Result<Option<String>, String> {
+        choose_of("Camera", current)
+    }
+
+    /// The ASCOM Chooser for any device type.
+    pub fn choose_of(kind: &str, current: &str) -> Result<Option<String>, String> {
         std::thread::spawn({
-            let current = current.to_string();
+            let (kind, current) = (kind.to_string(), current.to_string());
             move || -> Result<Option<String>, String> {
                 com_init();
                 let ch = Disp::create("ASCOM.Utilities.Chooser")?;
-                ch.put("DeviceType", v_str("Camera"))?;
+                ch.put("DeviceType", v_str(&kind))?;
                 let r = ch.call("Choose", vec![v_str(&current)])?;
                 let s = v_string(&r).unwrap_or_default();
                 Ok(if s.is_empty() { None } else { Some(s) })
@@ -335,11 +380,26 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{choose, drivers, setup_dialog};
+pub use win::{choose, choose_of, drivers, drivers_of, setup_dialog};
 
 #[cfg(not(windows))]
 pub fn drivers() -> Result<Vec<(String, String)>, String> {
     Err("ASCOM cameras are Windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn drivers_of(_: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(windows))]
+pub fn choose_of(_: &str, _: &str) -> Result<Option<String>, String> {
+    Err("ASCOM is Windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn setup_dialog(_: &str) -> Result<(), String> {
+    Err("ASCOM is Windows only".into())
 }
 
 // ---------------------------------------------------------------------------

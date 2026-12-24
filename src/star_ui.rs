@@ -1,0 +1,1234 @@
+//! Star test: the screens. The live view on the left, one card on the right
+//! with one main button, like the bench collimation. What to do next comes
+//! from `star_flow`, the pictures and numbers from `star_engine`.
+
+use crate::app::guided_ui::{bullseye_in, instruction, lead, more};
+use crate::guided as g;
+use crate::layouts::{self, DiagramStyle, Layout, Mirror};
+use crate::report::{Img, Page, StarReport};
+use crate::rig::{Kind, MountState, State, SIM};
+use crate::settings::Settings;
+use crate::star::{self, mag};
+use crate::star_engine::{Choice, Engine, Job, Learned, Picture, CENTRE_R};
+use crate::star_flow::{self as flow, Flow, Session, Step};
+use crate::star_sim::{Shared, World};
+use crate::theme;
+use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Stroke};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The built-in simulator, named so it can't be taken for ASCOM's own ones.
+const SIM_NAME: &str = "BrightCAL simulator";
+
+const EDGE: Color32 = Color32::from_rgb(0xf5, 0xcf, 0x3c);
+const SHADOW: Color32 = Color32::from_rgb(0x2f, 0xd3, 0xee);
+const ARROW: Color32 = Color32::from_rgb(0xff, 0x9f, 0x43);
+
+/// What the window should do after drawing.
+pub enum Out {
+    Stay,
+    Leave,
+    Report(Vec<Page>, Vec<Img>),
+}
+
+pub struct StarUi {
+    engine: Option<Engine>,
+    flow: Flow,
+    world: Shared,
+    drivers: Vec<(Kind, Vec<(String, String)>)>,
+    pick: usize,
+    filter: Option<usize>,
+    filter_set: bool,
+    nudge: f64,
+    tex: Vec<egui::TextureHandle>,
+    shown_seq: u64,
+    picture: Option<Picture>,
+    pictures: [Option<Img>; 4],
+    locks_loose: bool,
+    advanced: bool,
+    msg: Option<String>,
+    last_save: Instant,
+    /// Screenshot runs press the main button by themselves.
+    auto: Option<Instant>,
+    pub hold: bool,
+    entered: Option<String>,
+    pub entered_at: Instant,
+}
+
+impl StarUi {
+    pub fn new(s: &Settings, stamp: fn() -> String) -> StarUi {
+        let old = Session::load().unwrap_or_default();
+        // keep what was learned, start the test itself afresh
+        let ses = Session { knobs: old.knobs, maps_for: old.maps_for, learned: old.learned, started: stamp(), ..Default::default() };
+        let auto = std::env::var("BRIGHTCAL_STAR_AUTO").is_ok();
+        let seed = std::env::var("BRIGHTCAL_SIM_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| if auto { 11 } else { clock() });
+        let mut ui = StarUi {
+            engine: None,
+            flow: Flow::new(if auto { Session::default() } else { ses }, layout_of(s), stamp),
+            world: Arc::new(Mutex::new(World::new(seed))),
+            drivers: Vec::new(),
+            pick: 0,
+            filter: None,
+            filter_set: false,
+            nudge: 180.0,
+            tex: Vec::new(),
+            shown_seq: 0,
+            picture: None,
+            pictures: Default::default(),
+            locks_loose: false,
+            advanced: false,
+            msg: None,
+            last_save: Instant::now(),
+            auto: auto.then(Instant::now),
+            hold: false,
+            entered: None,
+            entered_at: Instant::now(),
+        };
+        if let Some(a) = std::env::var("BRIGHTCAL_SIM_AIR").ok().and_then(|v| v.parse().ok()) {
+            ui.world.lock().unwrap().air = a;
+        }
+        ui.refresh();
+        ui
+    }
+
+    fn refresh(&mut self) {
+        self.drivers = Kind::ALL.iter().map(|k| (*k, crate::ascom::drivers_of(k.ascom()).unwrap_or_default())).collect();
+    }
+
+    /// Name of what is on screen, for screenshot runs.
+    pub fn label(&self) -> String {
+        let st = format!("Star{:?}", self.flow.s.step);
+        match (&self.flow.ask, self.flow.busy(), self.flow.passed()) {
+            (Some(_), ..) => format!("{st}Turn"),
+            (_, true, _) => format!("{st}Busy"),
+            (_, _, true) => format!("{st}Good"),
+            _ => st,
+        }
+    }
+
+    fn sim(&self, s: &Settings) -> bool {
+        s.star_devices.get(Kind::Camera.ascom()).map(|d| d.0 == SIM).unwrap_or(false)
+    }
+
+    fn choices(&self, s: &Settings) -> Vec<Choice> {
+        Kind::ALL
+            .iter()
+            .filter_map(|k| s.star_devices.get(k.ascom()).map(|(id, n)| (*k, id.clone(), n.clone())))
+            .filter(|c| !c.1.is_empty())
+            .collect()
+    }
+
+    fn connect(&mut self, s: &Settings, ctx: &egui::Context) {
+        self.engine = None;
+        let c2 = ctx.clone();
+        let learned: Learned = self.flow.s.learned;
+        let e = Engine::start(&self.choices(s), learned, s.guided_scope.focal_mm, self.world.clone(), self.auto.is_none(), move || c2.request_repaint());
+        self.flow.s.camera = s.star_devices.get(Kind::Camera.ascom()).map(|d| if d.0 == SIM { SIM_NAME.to_string() } else { d.1.clone() }).unwrap_or_default();
+        self.engine = Some(e);
+        self.filter_set = false;
+        self.msg = None;
+    }
+
+    fn mount(&self) -> Option<MountState> {
+        match self.engine.as_ref()?.state(Kind::Mount)? {
+            State::Mount(m) => Some(m),
+            _ => None,
+        }
+    }
+    fn angle(&self) -> Option<f64> {
+        match self.engine.as_ref()?.state(Kind::Rotator)? {
+            State::Rotator { angle, .. } => Some(angle),
+            _ => None,
+        }
+    }
+    fn has(&self, k: Kind) -> bool {
+        self.engine.as_ref().and_then(|e| e.state(k)).is_some()
+    }
+
+    /// The main button of a step (pressed by itself in screenshot runs).
+    fn go(&mut self, ui: &mut egui::Ui, text: &str) -> bool {
+        let hit = theme::primary(ui, text);
+        if let Some(t) = self.auto {
+            if !self.hold && t.elapsed() > Duration::from_millis(1200) && self.entered_at.elapsed() > Duration::from_millis(600) {
+                self.auto = Some(Instant::now());
+                return true;
+            }
+        }
+        hit
+    }
+
+    // ------------------------------------------------------------------
+    pub fn show(&mut self, ui: &mut egui::Ui, s: &mut Settings, bar: impl FnOnce(&mut egui::Ui, &mut Settings, &mut bool, usize, &str)) -> Out {
+        let ctx = ui.ctx().clone();
+        if let Some(e) = &mut self.engine {
+            self.flow.tick(e);
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.auto.is_some() { 50 } else { 250 }));
+        let lb = self.label();
+        if self.entered.as_ref() != Some(&lb) {
+            self.entered = Some(lb);
+            self.entered_at = Instant::now();
+        }
+        self.take_picture(&ctx);
+        self.keep_pictures();
+        if self.flow.dirty && self.last_save.elapsed() > Duration::from_secs(1) && self.auto.is_none() {
+            self.flow.dirty = false;
+            self.last_save = Instant::now();
+            self.flow.s.updated = (self.flow.stamp)();
+            if let Err(e) = self.flow.s.save() {
+                self.msg = Some(format!("Could not save the session: {e}"));
+            }
+        }
+
+        let mut adv = self.advanced;
+        let top = egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(16, 10));
+        let step = self.flow.s.step;
+        egui::Panel::top("s_top").frame(top).show(ui, |ui| bar(ui, s, &mut adv, step.number(), step.title()));
+        self.advanced = adv;
+        if self.advanced {
+            let f = egui::Frame::new().fill(theme::card()).inner_margin(egui::Margin::same(14));
+            egui::Panel::left("s_adv").frame(f).resizable(true).default_size(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.advanced_ui(ui));
+            });
+        }
+        let mut out = Out::Stay;
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let full = ui.available_rect_before_wrap();
+            let card_w = 440.0f32.min(full.width() * 0.5);
+            let split = full.max.x - card_w;
+            let left = Rect::from_min_max(full.min, pos2(split, full.max.y));
+            let card = Rect::from_min_max(pos2(split, full.min.y), full.max);
+            ui.painter().rect_filled(card, 0.0, theme::card());
+            let inner = card.shrink2(vec2(22.0, 18.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.set_clip_rect(card);
+                egui::ScrollArea::vertical().id_salt("s_card").show(ui, |ui| {
+                    ui.set_width(inner.width() - 8.0);
+                    ui.set_max_width(inner.width() - 8.0);
+                    out = self.card(ui, s);
+                });
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+                ui.set_clip_rect(left);
+                self.view(ui, left);
+            });
+        });
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // the picture
+    // ------------------------------------------------------------------
+    fn take_picture(&mut self, ctx: &egui::Context) {
+        let Some(e) = &self.engine else {
+            self.picture = None;
+            return;
+        };
+        // the corner stars stay up while a turn is asked for
+        let hold = self.flow.s.step == Step::Corners && !self.flow.busy() && self.flow.now.is_some() && matches!(self.picture, Some(Picture::Mosaic(_)));
+        let p = {
+            let s = e.shown.lock().unwrap();
+            if hold && matches!(s.picture, Some((_, Picture::View { .. }))) {
+                return;
+            }
+            match &s.picture {
+                Some((n, p)) if *n != self.shown_seq => {
+                    self.shown_seq = *n;
+                    p.clone()
+                }
+                _ => return,
+            }
+        };
+        let imgs: Vec<egui::ColorImage> = match &p {
+            Picture::View { w, h, rgb, .. } => vec![egui::ColorImage::from_rgb([*w, *h], rgb)],
+            Picture::Mosaic(t) => t.iter().map(|t| egui::ColorImage::from_rgb([t.w, t.h], &t.rgb)).collect(),
+        };
+        self.tex.truncate(imgs.len());
+        for (i, im) in imgs.into_iter().enumerate() {
+            match self.tex.get_mut(i) {
+                Some(t) => t.set(im, egui::TextureOptions::LINEAR),
+                None => self.tex.push(ctx.load_texture(format!("star{i}"), im, egui::TextureOptions::LINEAR)),
+            }
+        }
+        self.picture = Some(p);
+    }
+
+    /// Keep before and after pictures for the report.
+    fn keep_pictures(&mut self) {
+        if self.flow.busy() {
+            return;
+        }
+        let slot = match (&self.picture, self.flow.s.step) {
+            (Some(Picture::View { star: Some(_), .. }), Step::Centre | Step::Learn) if self.pictures[0].is_none() && self.flow.s.start_centre.is_some() => 0,
+            (Some(Picture::View { star: Some(d), .. }), Step::Check) if self.flow.s.centre.is_some() && d.r > 20.0 => 1,
+            (Some(Picture::Mosaic(_)), Step::Corners) if self.flow.s.start_corners.is_some() => {
+                if self.pictures[2].is_none() {
+                    self.pictures[2] = self.picture.as_ref().and_then(to_img);
+                }
+                3
+            }
+            _ => return,
+        };
+        if slot != 1 || self.pictures[1].is_none() || self.shown_seq % 8 == 0 {
+            self.pictures[slot] = self.picture.as_ref().and_then(to_img);
+        }
+    }
+
+    fn view(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let p = ui.painter_at(area);
+        p.rect_filled(area, 0.0, if theme::night() { Color32::BLACK } else { Color32::from_rgb(5, 7, 10) });
+        let strip_h = 46.0;
+        let view = Rect::from_min_max(area.min + vec2(0.0, 52.0), area.max - vec2(0.0, strip_h + 8.0));
+        let font = FontId::proportional(14.0);
+        match &self.picture {
+            None => {
+                let t = match &self.engine {
+                    None => "The star appears here once the camera is connected.",
+                    Some(_) => "Waiting for the first picture…",
+                };
+                p.text(view.center(), Align2::CENTER_CENTER, t, FontId::proportional(16.0), theme::muted());
+            }
+            Some(Picture::View { w, h, star, .. }) if !self.tex.is_empty() => {
+                let k = (view.width() / *w as f32).min(view.height() / *h as f32);
+                let r = Rect::from_center_size(view.center(), vec2(*w as f32 * k, *h as f32 * k));
+                p.image(self.tex[0].id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), theme::image_tint());
+                if let Some(d) = star.filter(|d| d.r > 6.0) {
+                    let c = r.min + vec2((d.x + 0.5) * k, (d.y + 0.5) * k);
+                    let hc = r.min + vec2((d.hx + 0.5) * k, (d.hy + 0.5) * k);
+                    let (edge, sh, ar) = if theme::night() { (theme::text(), theme::accent(), theme::highlight()) } else { (EDGE, SHADOW, ARROW) };
+                    // the outlines as fitted, not idealised circles
+                    let line = |c: egui::Pos2, f: &dyn Fn(f32) -> f32| -> Vec<egui::Pos2> {
+                        (0..90).map(|i| i as f32 / 90.0 * std::f32::consts::TAU).map(|t| c + vec2(t.cos(), t.sin()) * f(t) * k).collect()
+                    };
+                    p.add(egui::Shape::closed_line(line(c, &|t| d.edge(t)), Stroke::new(2.0, edge)));
+                    p.add(egui::Shape::closed_line(line(hc, &|t| d.hole_edge(t)), Stroke::new(2.0, sh)));
+                    p.circle_filled(c, 3.0, edge);
+                    p.circle_filled(hc, 3.0, sh);
+                    // where the shadow would have to go, five times enlarged
+                    let v = c - hc;
+                    if v.length() > 1.5 {
+                        p.arrow(hc, v.normalized() * (v.length() * 5.0).min(d.r * k * 0.9), Stroke::new(2.5, ar));
+                    }
+                    let y = r.min.y.max(view.min.y) + 8.0;
+                    p.text(pos2(view.min.x + 14.0, y), Align2::LEFT_TOP, "star edge", font.clone(), edge);
+                    p.text(pos2(view.min.x + 14.0, y + 18.0), Align2::LEFT_TOP, "mirror's shadow", font.clone(), sh);
+                }
+                self.inset(&p, view);
+            }
+            Some(Picture::Mosaic(t)) if self.tex.len() == t.len() && t.len() == 9 => {
+                let (tw, th) = (t[0].w as f32, t[0].h as f32);
+                let k = ((view.width() - 40.0) / (3.0 * tw)).min((view.height() - 30.0) / (3.0 * th));
+                let size = vec2(tw * k, th * k);
+                let o = view.center() - vec2(size.x * 1.5 + 6.0, size.y * 1.5 + 6.0);
+                for (i, tile) in t.iter().enumerate() {
+                    let r = Rect::from_min_size(o + vec2((i % 3) as f32 * (size.x + 6.0), (i / 3) as f32 * (size.y + 6.0)), size);
+                    p.image(self.tex[i].id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), theme::image_tint());
+                    let (txt, col) = match tile.stretch {
+                        Some(v) => (format!("stretch {v:.0} %"), theme::text()),
+                        None => ("no star here".to_string(), theme::muted()),
+                    };
+                    p.text(r.left_bottom() + vec2(8.0, -6.0), Align2::LEFT_BOTTOM, txt, font.clone(), col);
+                }
+            }
+            _ => {}
+        }
+        // the banner: what is going on
+        let doing = self.engine.as_ref().map(|e| e.shown.lock().unwrap().doing.clone()).unwrap_or_default();
+        let text = if !doing.is_empty() {
+            format!("{doing}…")
+        } else if let Some(a) = &self.flow.ask {
+            g::turn_short(&a.label, a.turns)
+        } else {
+            String::new()
+        };
+        if !text.is_empty() {
+            let g1 = p.layout_no_wrap(text, FontId::proportional(17.0), theme::text());
+            let r = Rect::from_center_size(pos2(area.center().x, area.min.y + 28.0), g1.size() + vec2(32.0, 14.0));
+            p.rect_filled(r, 18.0, theme::raised());
+            p.galley(r.min + vec2(16.0, 7.0), g1, theme::text());
+        }
+        self.strip(&p, Rect::from_min_max(pos2(area.min.x, area.max.y - strip_h), area.max));
+    }
+
+    /// Whole frame, with where the star is.
+    fn inset(&self, p: &egui::Painter, view: Rect) {
+        let Some(e) = &self.engine else { return };
+        let s = e.shown.lock().unwrap();
+        let (Some(at), Some(Ok(cam))) = (s.place, &s.cam) else { return };
+        let w = 132.0;
+        let h = w * cam.h as f32 / cam.w.max(1) as f32;
+        let r = Rect::from_min_size(view.max - vec2(w + 14.0, h + 10.0), vec2(w, h));
+        p.rect_filled(r, 4.0, theme::bg().gamma_multiply(0.85));
+        p.rect_stroke(r, 4.0, Stroke::new(1.0, theme::muted()), egui::StrokeKind::Inside);
+        let m = theme::muted().gamma_multiply(0.5);
+        p.line_segment([r.center() - vec2(6.0, 0.0), r.center() + vec2(6.0, 0.0)], Stroke::new(1.0, m));
+        p.line_segment([r.center() - vec2(0.0, 6.0), r.center() + vec2(0.0, 6.0)], Stroke::new(1.0, m));
+        p.circle_filled(r.min + vec2(at.0 * w, at.1 * h), 4.0, if theme::night() { theme::text() } else { EDGE });
+        p.text(r.left_top() - vec2(0.0, 4.0), Align2::LEFT_BOTTOM, "star in the whole frame", FontId::proportional(12.0), theme::muted());
+    }
+
+    fn strip(&self, p: &egui::Painter, r: Rect) {
+        p.rect_filled(r, 0.0, theme::bg());
+        let Some(e) = &self.engine else { return };
+        let mut items: Vec<(&str, String)> = Vec::new();
+        if let Some(State::Focuser { pos, .. }) = e.state(Kind::Focuser) {
+            items.push(("Focuser", pos.to_string()));
+        }
+        if let Some(State::FilterWheel { names, pos }) = e.state(Kind::FilterWheel) {
+            items.push(("Filter", pos.and_then(|i| names.get(i).cloned()).unwrap_or_else(|| "turning".into())));
+        }
+        if let Some(a) = self.angle() {
+            items.push(("Rotator", format!("{a:.1}°")));
+        }
+        if let Some(m) = self.mount() {
+            items.push(("Mount", if m.parked { "parked" } else if m.slewing { "moving" } else if m.tracking { "tracking" } else { "not tracking" }.into()));
+        }
+        let s = e.shown.lock().unwrap();
+        if s.exposure > 0.0 {
+            items.push(("Exposure", format!("{:.1} s", s.exposure)));
+        }
+        if let Some(v) = s.live_r {
+            items.push(("Star", format!("{:.0} px wide", 2.0 * v)));
+        }
+        let mut x = r.min.x + 16.0;
+        for (k, v) in items {
+            let a = p.text(pos2(x, r.center().y - 8.0), Align2::LEFT_CENTER, k, FontId::proportional(12.0), theme::muted());
+            let b = p.text(pos2(x, r.center().y + 9.0), Align2::LEFT_CENTER, v, FontId::proportional(14.0), theme::text());
+            x = a.max.x.max(b.max.x) + 24.0;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // the card
+    // ------------------------------------------------------------------
+    fn card(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> Out {
+        let step = self.flow.s.step;
+        ui.label(RichText::new(format!("Step {} of {}", step.number(), Step::ALL.len())).size(13.5).color(theme::muted()));
+        ui.label(RichText::new(step.title()).size(26.0).strong());
+        ui.add_space(4.0);
+        if let Some(m) = self.msg.clone() {
+            theme::note(ui, theme::warn(), m);
+        }
+        let mut out = Out::Stay;
+        match step {
+            Step::Equipment => out = self.equipment(ui, s),
+            Step::Find => self.find(ui, s),
+            Step::Learn => self.learn(ui, s),
+            Step::Centre => self.adjust(ui, s),
+            Step::Lock => self.lock(ui),
+            Step::Corners => self.adjust(ui, s),
+            Step::Check => out = self.check(ui, s),
+        }
+        if step != Step::Equipment {
+            self.exposure_row(ui, s);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if theme::link(ui, "Back") {
+                    if let Some(e) = &self.engine {
+                        self.flow.stop(e);
+                    }
+                    let i = step.number() - 1;
+                    self.locks_loose = false;
+                    self.flow.goto(Step::ALL[i - 1], None);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::link(ui, "Leave the star test") {
+                        out = Out::Leave;
+                    }
+                });
+            });
+        }
+        out
+    }
+
+    /// Exposure: the app's choice or the person's.
+    fn exposure_row(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        let Some(e) = &self.engine else { return };
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.label(RichText::new("Exposure ").color(theme::muted()));
+            for (t, v) in [("Auto", 0.0), ("1 s", 1.0), ("2 s", 2.0), ("4 s", 4.0), ("8 s", 8.0), ("15 s", 15.0)] {
+                ui.selectable_value(&mut s.star_exposure, v, RichText::new(t).size(14.0));
+            }
+        });
+        *e.exposure.lock().unwrap() = (s.star_exposure > 0.0).then_some(s.star_exposure);
+        let (clipped, n) = {
+            let x = e.shown.lock().unwrap();
+            (x.clipped, x.averaged)
+        };
+        if clipped {
+            theme::note(ui, theme::warn(), "The star is overexposed. Go shorter, or lower the gain under Advanced.");
+        } else if n > 1 && matches!(self.picture, Some(Picture::View { .. })) {
+            ui.label(RichText::new(format!("The picture is an average of the last {n} frames. Longer exposures smooth out unsteady air.")).size(13.0).color(theme::muted()));
+        }
+    }
+
+    /// A failed job: what went wrong and a way on.
+    fn trouble(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(t) = self.flow.error.clone() else { return false };
+        if t == crate::rig::STOPPED {
+            theme::note(ui, theme::warn(), "Stopped.");
+        } else {
+            theme::note(ui, theme::bad(), t);
+        }
+        ui.add_space(6.0);
+        true
+    }
+
+    /// While something runs: a Stop button. True if busy.
+    fn working(&mut self, ui: &mut egui::Ui) -> bool {
+        if !self.flow.busy() {
+            return false;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let t = self.engine.as_ref().map(|e| e.shown.lock().unwrap().doing.clone()).unwrap_or_default();
+            ui.label(RichText::new(if t.is_empty() { "Working…".into() } else { format!("{t}…") }).size(16.0));
+        });
+        ui.add_space(8.0);
+        if theme::secondary(ui, "Stop") {
+            if let Some(e) = &self.engine {
+                self.flow.stop(e);
+            }
+        }
+        true
+    }
+
+    fn equipment(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> Out {
+        lead(ui, "Your imaging setup, through its ASCOM drivers. Only the camera is a must; with a focuser and a mount the app does the defocusing and keeps the star in the middle.");
+        ui.add_space(8.0);
+        let on = self.engine.is_some();
+        // fixed once: a row that is a little too wide must not widen the next
+        let row_w = ui.available_width();
+        for (k, list) in self.drivers.clone() {
+            let key = k.ascom().to_string();
+            let (mut id, mut name) = s.star_devices.get(&key).cloned().unwrap_or_default();
+            let old = id.clone();
+            ui.horizontal(|ui| {
+                tag(ui, 88.0, RichText::new(k.label()).size(15.0));
+                ui.add_enabled_ui(!on, |ui| {
+                    let shown = if id.is_empty() { "None" } else if id == SIM { SIM_NAME } else { name.as_str() }.to_string();
+                    // a box of its own, so a long name is cut short instead of pushing Setup out
+                    let cw = row_w - 96.0 - 84.0;
+                    ui.allocate_ui_with_layout(vec2(cw, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_max_width(cw);
+                        egui::ComboBox::from_id_salt(("star_dev", key.as_str())).width(cw).height(460.0).selected_text(shown).truncate().show_ui(ui, |ui| {
+                            ui.selectable_value(&mut id, String::new(), "None");
+                            ui.separator();
+                            ui.label(RichText::new("ASCOM drivers on this PC").size(12.5).color(theme::muted()));
+                            if list.is_empty() {
+                                ui.label(RichText::new("none installed").color(theme::muted()));
+                            }
+                            for (p, n) in &list {
+                                if ui.selectable_value(&mut id, p.clone(), n).clicked() {
+                                    name = n.clone();
+                                }
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Built into BrightCAL").size(12.5).color(theme::muted()));
+                            if ui.selectable_value(&mut id, SIM.to_string(), SIM_NAME).clicked() {
+                                name = SIM_NAME.into();
+                            }
+                        });
+                    });
+                    if !id.is_empty() && id != SIM && ui.button("Setup").on_hover_text("The driver's own settings").clicked() {
+                        if let Err(e) = crate::ascom::setup_dialog(&id) {
+                            self.msg = Some(e);
+                        }
+                    }
+                });
+            });
+            if id != old {
+                s.star_devices.insert(key, (id.clone(), if id.is_empty() { String::new() } else { name }));
+            }
+            if let (Some(e), false) = (&self.engine, id.is_empty()) {
+                let (t, c) = device_line(e, k);
+                ui.horizontal(|ui| {
+                    ui.add_space(96.0);
+                    ui.label(RichText::new(t).size(13.5).color(c));
+                });
+            }
+            ui.add_space(4.0);
+        }
+        let real: Vec<bool> = Kind::ALL.iter().filter_map(|k| s.star_devices.get(k.ascom())).filter(|d| !d.0.is_empty()).map(|d| d.0 == SIM).collect();
+        let mixed = real.contains(&true) && real.contains(&false);
+        if mixed {
+            theme::note(ui, theme::warn(), "The BrightCAL simulator can't be mixed with ASCOM drivers. Choose it for every device, or for none.");
+        }
+        ui.add_space(8.0);
+        let has_cam = s.star_devices.get(Kind::Camera.ascom()).map(|d| !d.0.is_empty()).unwrap_or(false);
+        if !on {
+            if !has_cam && self.auto.is_none() {
+                ui.label(RichText::new("Choose your camera to go on.").color(theme::muted()));
+            } else if !mixed {
+                if self.auto.is_some() {
+                    simulate(s);
+                }
+                if self.go(ui, "Connect") {
+                    self.connect(s, ui.ctx());
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::link(ui, "Practise with BrightCAL's simulator") {
+                    simulate(s);
+                    self.connect(s, ui.ctx());
+                }
+                if theme::link(ui, "Refresh the lists") {
+                    self.refresh();
+                }
+            });
+            more(ui, "Before you start", "Connect the same devices in your imaging program first if you like, but most camera drivers only allow one program at a time: disconnect the camera there. Stop autoguiding: an off-axis guider can't see a star out of focus. Start roughly in focus, with the telescope cooled to the outside temperature.");
+            ui.add_space(12.0);
+            if theme::link(ui, "Back to the start") {
+                return Out::Leave;
+            }
+        } else {
+            let cam = self.engine.as_ref().and_then(|e| e.shown.lock().unwrap().cam.clone());
+            let all_in = self.engine.as_ref().map(|e| e.devices.iter().all(|d| d.1.status().is_some())).unwrap_or(false);
+            if matches!(cam, Some(Ok(_))) && all_in {
+                self.sort_filter(s);
+                if self.go(ui, "Next: find a star") {
+                    self.flow.goto(Step::Find, None);
+                }
+            } else if cam.is_none() || !all_in {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Connecting…");
+                });
+            }
+            ui.add_space(6.0);
+            if theme::link(ui, "Disconnect") {
+                self.engine = None;
+                self.picture = None;
+            }
+        }
+        Out::Stay
+    }
+
+    /// Preselect the filter: the one used last, else red.
+    fn sort_filter(&mut self, s: &Settings) {
+        if self.filter_set {
+            return;
+        }
+        if let Some(State::FilterWheel { names, .. }) = self.engine.as_ref().and_then(|e| e.state(Kind::FilterWheel)) {
+            self.filter = names.iter().position(|n| *n == s.star_filter && !n.is_empty()).or_else(|| star::red_filter(&names));
+            self.filter_set = true;
+        }
+    }
+
+    fn find(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        lead(ui, "A bright star in the middle of the picture, defocused until it is a ring about 100 px wide.");
+        ui.add_space(8.0);
+        if self.working(ui) {
+            return;
+        }
+        let failed = self.trouble(ui);
+        let live_r = self.engine.as_ref().and_then(|e| e.shown.lock().unwrap().live_r).unwrap_or(0.0);
+        let ready = !failed && (0.7 * CENTRE_R..2.2 * CENTRE_R).contains(&live_r);
+        if ready {
+            theme::note(ui, theme::good(), "The star is defocused and being followed.");
+            ui.add_space(8.0);
+            if self.go(ui, "Next: learn the screws") {
+                self.locks_loose = false;
+                self.flow.goto(Step::Learn, None);
+                return;
+            }
+            ui.add_space(10.0);
+        }
+        // the filter
+        if let Some(State::FilterWheel { names, .. }) = self.engine.as_ref().and_then(|e| e.state(Kind::FilterWheel)) {
+            self.sort_filter(s);
+            ui.horizontal(|ui| {
+                tag(ui, 60.0, RichText::new("Filter").size(15.0));
+                let cur = self.filter.and_then(|i| names.get(i).cloned()).unwrap_or_else(|| "Leave as it is".into());
+                egui::ComboBox::from_id_salt("star_filter").width(200.0).selected_text(cur).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.filter, None, "Leave as it is");
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_value(&mut self.filter, Some(i), n).clicked() {
+                            s.star_filter = n.clone();
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new("Red shimmers least. The app keeps this filter for the whole test.").size(13.5).color(theme::muted()));
+            self.flow.s.filter = self.filter.and_then(|i| names.get(i).cloned()).unwrap_or_default();
+            ui.add_space(8.0);
+        }
+        // the star
+        let mount = self.mount();
+        let mut picked = None;
+        match &mount {
+            Some(m) if m.parked => theme::note(ui, theme::warn(), "The mount is parked. Unpark it in its own program, and it can be used here."),
+            Some(m) if m.can_slew => {
+                let list = star::candidates(m.sidereal, m.lat);
+                if !list.is_empty() {
+                    self.pick = self.pick.min(list.len() - 1);
+                    ui.horizontal(|ui| {
+                        tag(ui, 60.0, RichText::new("Star").size(15.0));
+                        let l = |x: &(&str, f64, f64, f32, f64)| format!("{}, {:.0}° high", x.0, x.4);
+                        egui::ComboBox::from_id_salt("star_pick").width(200.0).selected_text(l(&list[self.pick])).show_ui(ui, |ui| {
+                            for (i, x) in list.iter().enumerate().take(14) {
+                                ui.selectable_value(&mut self.pick, i, l(x));
+                            }
+                        });
+                    });
+                    picked = Some(list[self.pick]);
+                    ui.label(RichText::new("High stars are steadiest. Those first in the list also have good stars around them for the corners.").size(13.5).color(theme::muted()));
+                    ui.add_space(8.0);
+                }
+            }
+            _ => theme::note(ui, theme::accent(), "No mount to steer: point the telescope at a bright star, high up, and keep it tracking."),
+        }
+        let Some(e) = &mut self.engine else { return };
+        let by_hand = e.device(Kind::Focuser).is_none();
+        if by_hand {
+            theme::note(ui, theme::accent(), format!("No focuser to steer: defocus by hand until the star is about 100 px wide. Now: {:.0} px.", 2.0 * live_r));
+            ui.add_space(6.0);
+        }
+        let mut jobs = flow::prepare_jobs(e, self.filter);
+        if let Some(p) = picked {
+            let label = format!("Go to {}, centre and defocus", p.0);
+            let hit = if ready { theme::secondary(ui, &label) } else { self.go(ui, &label) };
+            if hit {
+                self.flow.s.star = p.0.into();
+                jobs.insert(0, Job::GoTo { ra: p.1, dec: p.2 });
+                if self.sim(s) {
+                    // the simulated sky is built around whichever star is picked
+                    let mut w = self.world.lock().unwrap();
+                    w.target = (p.1, p.2);
+                }
+                self.flow.run(self.engine.as_mut().unwrap(), &jobs);
+                return;
+            }
+            ui.add_space(4.0);
+        }
+        let label = if by_hand { "Find the star" } else { "Use the star in the picture" };
+        let hit = if picked.is_some() || ready { theme::secondary(ui, label) } else { self.go(ui, label) };
+        if hit {
+            self.flow.run(self.engine.as_mut().unwrap(), &jobs);
+            return;
+        }
+        if mount.map(|m| m.can_slew && !m.parked).unwrap_or(false) {
+            self.arrows(ui);
+        }
+    }
+
+    /// Small mount moves, for when the star isn't in the frame.
+    fn arrows(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Star not in view?").color(theme::muted()));
+            for (t, e, n) in [("N", 0.0, 1.0), ("S", 0.0, -1.0), ("E", 1.0, 0.0), ("W", -1.0, 0.0)] {
+                if ui.button(RichText::new(t).strong()).clicked() {
+                    let k = self.nudge;
+                    self.flow.run(self.engine.as_mut().unwrap(), &[Job::Nudge(e * k, n * k)]);
+                }
+            }
+            for (t, v) in [("1'", 60.0), ("3'", 180.0), ("10'", 600.0)] {
+                ui.selectable_value(&mut self.nudge, v, t);
+            }
+        });
+    }
+
+    fn diagram(&self, ui: &mut egui::Ui, m: Mirror, st: DiagramStyle) {
+        let w = ui.available_width().clamp(160.0, 280.0);
+        ui.vertical_centered(|ui| layouts::draw(ui, m, self.flow.layout.mirror(m), &st, w));
+    }
+
+    fn learn(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        let m = self.flow.recipe.centre;
+        if self.flow.ready {
+            return self.adjust(ui, s);
+        }
+        let locks = self.flow.layout.mirror(m).screws.iter().any(|x| x.lock);
+        if locks && !self.locks_loose {
+            instruction(ui, "Loosen all the small lock screws on the primary");
+            lead(ui, "Just enough that the large screws turn freely. They stay loose until the centre star is done.");
+            self.diagram(ui, m, DiagramStyle { all_locks: true, turn_dir: -1.0, ..Default::default() });
+            if self.go(ui, "Done, all loose") {
+                self.locks_loose = true;
+            }
+            self.secondary_first(ui);
+            return;
+        }
+        let angle = self.angle();
+        if self.flow.knows(m, angle) {
+            instruction(ui, "Your screws are known from last time");
+            lead(ui, "The camera is at the same angle, so what each screw does still holds. Each turn is checked anyway.");
+            ui.add_space(8.0);
+            if self.go(ui, "Use what was learned") {
+                self.flow.s.step = Step::Centre;
+                self.flow.begin(self.engine.as_mut().unwrap());
+            }
+            if theme::secondary(ui, "Learn them again") {
+                self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
+            }
+            return;
+        }
+        instruction(ui, "Find out what each screw does");
+        lead(ui, "First the app looks at the star on both sides of focus. Then you turn A, B and C once each, 1/16 turn, and it sees which way the shadow goes. No need to turn them back.");
+        ui.add_space(8.0);
+        if self.go(ui, "Start") {
+            self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
+            return;
+        }
+        self.secondary_first(ui);
+    }
+
+    /// The usual order is the primary first. When the secondary is far out,
+    /// the corners can be done before it.
+    fn secondary_first(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        if theme::link(ui, "Secondary far out? Do the corner stars first") {
+            self.flow.goto(Step::Corners, None);
+        }
+    }
+
+    /// Learning and adjusting: one turn at a time.
+    fn adjust(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        let Some(m) = self.flow.mirror() else { return };
+        let corners = m == self.flow.recipe.corners;
+        let angle = self.angle();
+        if !self.flow.ready {
+            if !corners {
+                // came back here without a map
+                return self.flow.goto(Step::Learn, None);
+            }
+            instruction(ui, "Now the secondary, for the corners");
+            lead(ui, "The app compares stars all over the frame. Stars stretched more on one side than the other mean the secondary needs a small turn.");
+            ui.add_space(6.0);
+            self.diagram(ui, m, DiagramStyle::default());
+            if self.flow.layout.mirror(m).centre_bolt {
+                theme::note(ui, theme::warn(), "Never touch the bolt in the centre. Only the screws around it.");
+                ui.add_space(6.0);
+            }
+            if self.flow.knows(m, angle) {
+                if self.go(ui, "Measure the corners") {
+                    self.flow.begin(self.engine.as_mut().unwrap());
+                }
+                if theme::link(ui, "Learn these screws again") {
+                    self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
+                }
+            } else {
+                if self.go(ui, "Start") {
+                    self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
+                }
+                if theme::secondary(ui, "Only measure, no turns") {
+                    self.flow.begin(self.engine.as_mut().unwrap());
+                }
+            }
+            return;
+        }
+        let tol = self.flow.tol(m);
+        let label = if corners { "corners uneven by" } else { "shadow off centre" };
+        let now = self.flow.now.filter(|n| n.0 == m).map(|n| n.1);
+        // learning: which screw
+        if let Some((i, n)) = self.flow.learning() {
+            ui.label(RichText::new(format!("Learning screw {} of {n}", i.min(n))).color(theme::muted()));
+        } else {
+            bullseye_in(ui, now.map(|r| r.v), tol, label, "%");
+            if let Some(r) = now {
+                ui.label(RichText::new(format!("give or take {:.1} %", r.err.max(0.1))).size(13.0).color(theme::muted()));
+            }
+        }
+        if let (Some(t), false) = (self.flow.stretched(), corners) {
+            theme::note(ui, theme::warn(), t);
+            ui.add_space(4.0);
+        }
+        if let Some(w) = self.flow.warn.clone() {
+            theme::note(ui, theme::warn(), w);
+            ui.add_space(4.0);
+        }
+        if self.working(ui) {
+            return;
+        }
+        if self.trouble(ui) {
+            if self.flow.can_retry() && theme::primary(ui, "Try again") {
+                self.flow.retry(self.engine.as_mut().unwrap());
+            }
+            if self.has(Kind::Mount) {
+                self.arrows(ui);
+            }
+            return;
+        }
+        if let Some(a) = self.flow.ask.clone() {
+            instruction(ui, g::turn_short(&a.label, a.turns));
+            ui.label(RichText::new(g::viewpoint(m)).size(15.0).color(theme::highlight()));
+            self.diagram(ui, m, DiagramStyle { highlight: Some(a.screw), turn_dir: a.turns.signum(), ..Default::default() });
+            if let (Some(x), Some(r)) = (a.expected, now) {
+                let to = mag((r.v.0 + x.0, r.v.1 + x.1));
+                ui.label(RichText::new(format!("Should bring it from {:.1} % to about {to:.1} %.", mag(r.v))).color(theme::muted()));
+            }
+            let sim = self.sim(s);
+            let hit = self.go(ui, if sim { "Turn it for me (simulator)" } else { "Done, I turned it" });
+            if !sim {
+                let t = if self.has(Kind::Mount) { "The star will jump. The app brings it back to the middle, then measures." } else { "Bring the star back to the middle, then press the button." };
+                ui.label(RichText::new(t).size(13.5).color(theme::muted()));
+            }
+            if hit {
+                if sim {
+                    self.world.lock().unwrap().turn(m, a.screw, self.flow.layout.mirror(m).screws.len(), a.turns);
+                }
+                self.flow.confirm(self.engine.as_mut().unwrap());
+            }
+            return;
+        }
+        if now.is_none() {
+            return;
+        }
+        if self.flow.unsure() {
+            theme::note(ui, theme::warn(), "The readings scatter too much to say which screw to turn, so the app is not guessing. Try a longer exposure, or wait for calmer air.");
+            ui.add_space(8.0);
+            if self.go(ui, "Measure again") {
+                self.flow.again(self.engine.as_mut().unwrap());
+            }
+            return;
+        }
+        if self.flow.passed() {
+            theme::note(ui, theme::good(), if corners { "The corners match." } else { "The shadow is centred." });
+        } else {
+            theme::note(ui, theme::warn(), "Not inside the target yet.");
+        }
+        ui.add_space(8.0);
+        let next = if !corners {
+            (Step::Lock, "Next: lock the primary")
+        } else if self.flow.knows(self.flow.recipe.centre, angle) {
+            (Step::Check, "Next: final check")
+        } else {
+            (Step::Learn, "Next: the primary and the centre star")
+        };
+        if self.go(ui, next.1) {
+            self.flow.goto(next.0, None);
+            return;
+        }
+        ui.horizontal(|ui| {
+            if theme::link(ui, "Measure again") {
+                self.flow.again(self.engine.as_mut().unwrap());
+            }
+            if theme::link(ui, "Learn the screws again") {
+                self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
+            }
+        });
+    }
+
+    fn lock(&mut self, ui: &mut egui::Ui) {
+        let m = self.flow.recipe.centre;
+        if self.working(ui) {
+            return;
+        }
+        if self.trouble(ui) {
+            if self.flow.can_retry() && theme::primary(ui, "Try again") {
+                self.flow.retry(self.engine.as_mut().unwrap());
+            }
+            if theme::secondary(ui, "Go on without measuring") {
+                self.flow.goto(Step::Corners, None);
+            }
+            return;
+        }
+        let tol = self.flow.tol(m);
+        match self.flow.now {
+            None => {
+                let locks = self.flow.layout.mirror(m).screws.iter().any(|x| x.lock);
+                instruction(ui, if locks { "Tighten all the lock screws" } else { "Check the primary's screws are snug" });
+                lead(ui, "A little on each in turn, round and round, until all are snug. Then the app checks that nothing moved.");
+                self.diagram(ui, m, DiagramStyle { all_locks: locks, turn_dir: 1.0, ..Default::default() });
+                if self.go(ui, "Done, all snug") {
+                    self.flow.again(self.engine.as_mut().unwrap());
+                }
+            }
+            Some((_, r)) => {
+                bullseye_in(ui, Some(r.v), tol, "shadow off centre", "%");
+                let ok = mag(r.v) <= tol;
+                if ok {
+                    theme::note(ui, theme::good(), "Locked, and still centred.");
+                } else {
+                    theme::note(ui, theme::warn(), "Tightening the locks moved the mirror. Loosen them, adjust again, and tighten more evenly.");
+                }
+                ui.add_space(8.0);
+                if ok {
+                    if self.go(ui, "Next: corner stars") {
+                        self.flow.goto(Step::Corners, None);
+                    }
+                } else {
+                    if theme::primary(ui, "The locks are loose, adjust again") {
+                        self.back_to_centre();
+                    }
+                    if theme::secondary(ui, "Go on anyway") {
+                        self.flow.goto(Step::Corners, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Work on the centre star again, learning its screws first if need be.
+    fn back_to_centre(&mut self) {
+        if self.flow.knows(self.flow.recipe.centre, self.angle()) {
+            self.flow.goto(Step::Centre, self.engine.as_mut());
+        } else {
+            self.locks_loose = true;
+            self.flow.goto(Step::Learn, None);
+        }
+    }
+
+    fn check(&mut self, ui: &mut egui::Ui, s: &Settings) -> Out {
+        if self.working(ui) {
+            return Out::Stay;
+        }
+        if self.trouble(ui) && self.flow.can_retry() && theme::secondary(ui, "Try again") {
+            self.flow.retry(self.engine.as_mut().unwrap());
+            return Out::Stay;
+        }
+        if self.flow.now.is_none() {
+            lead(ui, "The secondary's turns change the centre star a little, so look at it once more.");
+            ui.add_space(8.0);
+            if self.go(ui, "Measure the centre star") {
+                self.flow.check_centre(self.engine.as_mut().unwrap());
+            }
+            return Out::Stay;
+        }
+        for (what, v, tol) in self.flow.results() {
+            ui.horizontal(|ui| {
+                tag(ui, 130.0, RichText::new(what).size(17.0));
+                match v {
+                    Some(v) => {
+                        let ok = v <= tol;
+                        ui.label(RichText::new(format!("{v:.1} %")).size(20.0).strong());
+                        ui.label(RichText::new(format!("limit {tol:.0} %")).color(theme::muted()));
+                        theme::pill(ui, if ok { theme::good() } else { theme::bad() }, if ok { "PASS" } else { "FAIL" });
+                    }
+                    None => {
+                        ui.label(RichText::new("not measured").color(theme::muted()));
+                    }
+                }
+            });
+        }
+        ui.label(RichText::new("The limits are working values and may change as more telescopes are measured.").size(13.0).color(theme::muted()));
+        if let Some(v) = self.flow.s.other_side {
+            ui.add_space(6.0);
+            let ok = mag(v) <= 1.5 * flow::CENTRE_TOL;
+            theme::note(
+                ui,
+                if ok { theme::good() } else { theme::warn() },
+                format!("Other side of focus: {:.1} %. {}", mag(v), if ok { "Both sides agree." } else { "The two sides differ. Go back to the centre star once more, or wait for steadier air." }),
+            );
+        }
+        ui.add_space(10.0);
+        let centre_ok = self.flow.s.centre.map(|r| mag(r.v) <= flow::CENTRE_TOL).unwrap_or(false);
+        let corners_ok = self.flow.s.corners.map(|r| mag(r.v) <= flow::CORNER_TOL).unwrap_or(false);
+        let mut out = Out::Stay;
+        if !centre_ok {
+            ui.label(RichText::new("Loosen the three locks first, then:").color(theme::muted()));
+            if self.go(ui, "Back to the centre star") {
+                self.back_to_centre();
+                return Out::Stay;
+            }
+        } else if !corners_ok && self.flow.s.corners.is_some() {
+            if self.go(ui, "Back to the corner stars") {
+                self.flow.goto(Step::Corners, None);
+                return Out::Stay;
+            }
+        } else if self.has(Kind::Focuser) && self.flow.s.other_side.is_none() {
+            if self.go(ui, "Check the other side of focus") {
+                self.flow.check_other_side(self.engine.as_mut().unwrap());
+                return Out::Stay;
+            }
+        } else if self.go(ui, "Create report") {
+            out = self.report(s);
+        }
+        ui.add_space(4.0);
+        if self.has(Kind::Focuser) && theme::secondary(ui, "Go back to focus") {
+            self.flow.run(self.engine.as_mut().unwrap(), &[Job::Focus]);
+        }
+        if theme::secondary(ui, "Measure again") {
+            self.flow.check_centre(self.engine.as_mut().unwrap());
+        }
+        if !(centre_ok && corners_ok) && theme::link(ui, "Create report") {
+            out = self.report(s);
+        }
+        out
+    }
+
+    fn report(&mut self, s: &Settings) -> Out {
+        let f = &self.flow.s;
+        let t = (self.flow.stamp)();
+        let start = [f.start_centre.map(mag), f.start_corners.map(mag)];
+        let d = StarReport {
+            when: format!("{}-{}-{} {}:{} UTC", &t[0..4], &t[4..6], &t[6..8], &t[9..11], &t[11..13]),
+            scope: s.guided_scope,
+            layout: self.flow.layout.name.clone(),
+            camera: f.camera.clone(),
+            star: f.star.clone(),
+            filter: f.filter.clone(),
+            rows: self.flow.results().into_iter().zip(start).map(|((n, v, t), st)| (n.to_string(), st, v, t)).collect(),
+            own: f.own.map(mag),
+            other_side: f.other_side.map(mag),
+            corner_stars: f.corner_stars,
+            log: f.log.clone(),
+            passes: f.passes.clone(),
+            pictures: self.pictures.clone(),
+        };
+        let (p, i) = crate::report::star_layout(&d);
+        Out::Report(p, i)
+    }
+
+    // ------------------------------------------------------------------
+    fn advanced_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Advanced").size(20.0).strong());
+        ui.add_space(6.0);
+        let busy = self.flow.busy();
+        let Some(e) = &mut self.engine else {
+            ui.label(RichText::new("Connect the equipment first.").color(theme::muted()));
+            return;
+        };
+        let mut live = e.live.load(Ordering::Relaxed);
+        if ui.checkbox(&mut live, "Live picture").changed() {
+            e.live.store(live, Ordering::Relaxed);
+        }
+        let (cam, focus, one) = {
+            let s = e.shown.lock().unwrap();
+            (s.cam.clone(), s.focus, s.live)
+        };
+        if let Some(Ok(c)) = cam {
+            ui.label(RichText::new(format!("{}  {} × {}", c.name, c.w, c.h)).small().color(theme::muted()));
+            if let Some((lo, hi, now)) = c.gain {
+                let mut g = now;
+                let r = ui.add_enabled(!busy, egui::Slider::new(&mut g, lo..=hi).text("gain"));
+                if (r.drag_stopped() || (r.changed() && !r.dragged())) && g != now {
+                    self.flow.run(e, &[Job::Gain(g)]);
+                }
+            }
+        }
+        if let Some(v) = one {
+            ui.label(RichText::new(format!("this frame: {:+.1}, {:+.1} %", v.0, v.1)).small());
+        }
+        if let Some(v) = self.flow.s.own {
+            ui.label(RichText::new(format!("own offset taken out: {:.1} %", mag(v))).small()).on_hover_text("The part of the shadow's offset that flips from one side of focus to the other. It is not the mirrors' aim.");
+        }
+        if e.device(Kind::Focuser).is_some() {
+            ui.separator();
+            ui.label("Focuser");
+            if let Some(f) = focus {
+                ui.label(RichText::new(format!("focus is near {f:.0}")).small().color(theme::muted()));
+            }
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for n in [-500, -100, -20, 20, 100, 500] {
+                        if ui.small_button(format!("{n:+}")).clicked() {
+                            self.flow.run(e, &[Job::Step(n)]);
+                        }
+                    }
+                });
+            });
+        }
+        ui.separator();
+        ui.label(format!("Turn log ({})", self.flow.s.log.len()));
+        if let Some(t) = self.flow.s.log.iter().rev().find(|t| t.turns != 0.0).cloned() {
+            ui.label(RichText::new(format!("To undo the last turn: {}", t.undo_hint())).small());
+            let ok = !busy && self.flow.learning().is_none() && matches!(self.flow.s.step, Step::Centre | Step::Corners);
+            if ui.add_enabled(ok, egui::Button::new("I undid it").small()).clicked() {
+                let sim = self.flow.s.camera == SIM_NAME;
+                if sim {
+                    let l = self.flow.layout.mirror(t.mirror);
+                    if let Some(i) = l.screws.iter().position(|x| x.label == t.screw) {
+                        self.world.lock().unwrap().turn(t.mirror, i, l.screws.len(), -t.turns);
+                    }
+                }
+                self.flow.undo_last(e);
+            }
+        }
+        egui::Grid::new("star_log").striped(true).num_columns(2).show(ui, |ui| {
+            for t in self.flow.s.log.iter().rev() {
+                ui.label(RichText::new(t.describe()).small());
+                let v = match (t.before, t.after) {
+                    (Some(b), Some(a)) => format!("{:.1} → {:.1} %", mag(b), mag(a)),
+                    _ => t.purpose.clone(),
+                };
+                ui.label(RichText::new(v).small().weak());
+                ui.end_row();
+            }
+        });
+    }
+}
+
+/// A row's name, in a column of its own.
+fn tag(ui: &mut egui::Ui, w: f32, t: RichText) {
+    ui.allocate_ui_with_layout(vec2(w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(w);
+        ui.label(t);
+    });
+}
+
+fn layout_of(s: &Settings) -> Layout {
+    let (all, _) = layouts::all();
+    let id = if s.guided_layout.is_empty() { layouts::DEFAULT_LAYOUT } else { &s.guided_layout };
+    all.iter().find(|l| l.id == id).cloned().unwrap_or_else(|| layouts::builtin().remove(0))
+}
+
+fn simulate(s: &mut Settings) {
+    for k in Kind::ALL {
+        s.star_devices.insert(k.ascom().into(), (SIM.into(), SIM_NAME.into()));
+    }
+}
+
+fn clock() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1)
+}
+
+fn device_line(e: &Engine, k: Kind) -> (String, Color32) {
+    if k == Kind::Camera {
+        return match &e.shown.lock().unwrap().cam {
+            None => ("connecting…".into(), theme::muted()),
+            Some(Ok(c)) => (format!("{} × {} px, {:.2} µm{}", c.w, c.h, c.px_um, if c.color { ", colour" } else { "" }), theme::good()),
+            Some(Err(x)) => (x.clone(), theme::bad()),
+        };
+    }
+    match e.device(k).and_then(|d| d.status()) {
+        None => ("connecting…".into(), theme::muted()),
+        Some(Err(x)) => (x, theme::bad()),
+        Some(Ok(State::Focuser { pos, max, .. })) => (format!("at {pos} of {max}"), theme::good()),
+        Some(Ok(State::FilterWheel { names, .. })) => (names.join(", "), theme::good()),
+        Some(Ok(State::Rotator { angle, .. })) => (format!("at {angle:.1}°, held still during the test"), theme::good()),
+        Some(Ok(State::Mount(m))) => {
+            if m.parked {
+                ("parked".into(), theme::warn())
+            } else if !m.can_slew {
+                ("connected, but can't be steered from here".into(), theme::warn())
+            } else if m.tracking {
+                ("tracking".into(), theme::good())
+            } else {
+                ("not tracking yet".into(), theme::warn())
+            }
+        }
+    }
+}
+
+fn to_img(p: &Picture) -> Option<Img> {
+    match p {
+        Picture::View { w, h, rgb, star } => {
+            let im = Img { w: *w, h: *h, rgb: rgb.clone() };
+            let d = star.as_ref()?;
+            Some(im.crop_scale(d.x, d.y, d.r * 1.8, 700))
+        }
+        Picture::Mosaic(t) if t.len() == 9 => {
+            let (tw, th) = (t[0].w, t[0].h);
+            let gap = 4;
+            let (w, h) = (3 * tw + 2 * gap, 3 * th + 2 * gap);
+            let mut rgb = vec![70u8; w * h * 3];
+            for (i, t) in t.iter().enumerate() {
+                let (ox, oy) = ((i % 3) * (tw + gap), (i / 3) * (th + gap));
+                for y in 0..t.h.min(th) {
+                    let n = t.w.min(tw) * 3;
+                    let d = ((oy + y) * w + ox) * 3;
+                    rgb[d..d + n].copy_from_slice(&t.rgb[y * t.w * 3..y * t.w * 3 + n]);
+                }
+            }
+            Some(Img { w, h, rgb })
+        }
+        _ => None,
+    }
+}

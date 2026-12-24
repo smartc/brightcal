@@ -274,7 +274,7 @@ fn callout(ui: &mut egui::Ui, col: Color32, text: impl Into<String>) {
 }
 
 /// The step's one instruction, in large type.
-fn instruction(ui: &mut egui::Ui, text: impl Into<String>) {
+pub(crate) fn instruction(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.add_space(2.0);
     ui.label(RichText::new(text.into()).size(19.0).strong());
     ui.add_space(4.0);
@@ -285,12 +285,12 @@ fn big_button(ui: &mut egui::Ui, text: &str) -> bool {
 }
 
 /// Lead text under the title.
-fn lead(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn lead(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(15.5).color(theme::muted()));
 }
 
 /// Help text tucked away.
-fn more(ui: &mut egui::Ui, title: &str, body: &str) {
+pub(crate) fn more(ui: &mut egui::Ui, title: &str, body: &str) {
     egui::CollapsingHeader::new(RichText::new(title).color(theme::muted()).size(14.0)).id_salt(title).show(ui, |ui| {
         ui.label(RichText::new(body).size(14.0).color(theme::muted()));
     });
@@ -298,6 +298,10 @@ fn more(ui: &mut egui::Ui, title: &str, body: &str) {
 
 /// Bullseye + one big number: where a reading is relative to its target.
 fn bullseye(ui: &mut egui::Ui, v: Option<V2>, tol: f32, label: &str) {
+    bullseye_in(ui, v, tol, label, "px");
+}
+
+pub(crate) fn bullseye_in(ui: &mut egui::Ui, v: Option<V2>, tol: f32, label: &str, unit: &str) {
     let h = 150.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
     let p = ui.painter_at(rect);
@@ -327,14 +331,14 @@ fn bullseye(ui: &mut egui::Ui, v: Option<V2>, tol: f32, label: &str) {
             }
             p.circle_filled(c + d, 8.0, col);
             p.circle_stroke(c + d, 8.0, egui::Stroke::new(2.0, theme::bg()));
-            p.text(egui::pos2(tx, c.y - 34.0), egui::Align2::LEFT_CENTER, format!("{:.1} px", mag(v)), egui::FontId::proportional(36.0), col);
+            p.text(egui::pos2(tx, c.y - 34.0), egui::Align2::LEFT_CENTER, format!("{:.1} {unit}", mag(v)), egui::FontId::proportional(36.0), col);
         }
         None => {
             p.text(egui::pos2(tx, c.y - 34.0), egui::Align2::LEFT_CENTER, "--", egui::FontId::proportional(36.0), col);
         }
     }
     p.text(egui::pos2(tx, c.y + 6.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(15.0), theme::text());
-    p.text(egui::pos2(tx, c.y + 28.0), egui::Align2::LEFT_CENTER, format!("target: inside {:.1} px", tol), egui::FontId::proportional(13.5), theme::muted());
+    p.text(egui::pos2(tx, c.y + 28.0), egui::Align2::LEFT_CENTER, format!("target: inside {tol:.1} {unit}"), egui::FontId::proportional(13.5), theme::muted());
 }
 
 enum Wait {
@@ -940,6 +944,7 @@ impl App {
             .map(|(i, im)| ctx.load_texture(format!("pages_img{i}"), egui::ColorImage::from_rgb([im.w, im.h], &im.rgb), egui::TextureOptions::LINEAR))
             .collect();
         self.guided.preview = Some(Preview { pages, tex, pdf, name: name.into(), opened: Instant::now() });
+        self.guided.entered_at = Instant::now();
     }
 
     /// Explanation of the secondary-centring reading (information only).
@@ -2711,8 +2716,9 @@ impl App {
         for t in if self.rc() { rc_steps } else { newt_steps } {
             ui.label(format!("•  {t}"));
         }
-        if self.rc() {
-            ui.label(RichText::new("A guided star test is planned for a future version.").small().color(theme::muted()));
+        if self.rc() && theme::secondary(ui, "Do the guided star test") {
+            self.open_star();
+            return;
         }
         if let Some(v) = &self.guided.session.verified {
             ui.label(RichText::new(format!("Final check: {v}")).small());

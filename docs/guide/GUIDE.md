@@ -52,7 +52,7 @@ When you turn a primary screw on a GSO RC, the focuser and camera tilt with the 
 9. **Primary aim (rough)**: the same for the primary, centring the secondary on the camera axis. Keep the locks loose. Turning the primary moves the secondary reading a little too, so BrightCAL sends you back to the secondary if it drifts.
 10. **Lock up**: snug all the lock screws together, a little on each in turn, while BrightCAL watches; it warns if the image moves more than 1.5 px.
 11. **Final check**: steady readings, then a PDF report with before and after pictures.
-12. **Star test**: on a steady night, finish on a star (see below). A guided star test is planned for a future version.
+12. **Star test**: on a steady night, finish on a star (see below). *Do the guided star test* takes you there.
 
 ## Reading the final check and report
 
@@ -63,7 +63,9 @@ When you turn a primary screw on a GSO RC, the focuser and camera tilt with the 
 
 ## Finishing on a star (Ritchey-Chretien)
 
-Let the telescope cool. Then:
+**The guided star test** (choose *Star test* when BrightCAL opens) does this with you, using your imaging camera and, if you have them, the focuser, mount, filter wheel and rotator through ASCOM. It centres and defocuses a star, measures the shadow, names the screw and the amount, and brings the star back after each turn. It is new and has only been tried on the simulator, so treat its limits (3 % in the centre, 5 % in the corners) as provisional. Stop autoguiding first, and try *Practise with BrightCAL's simulator* indoors.
+
+By hand: let the telescope cool. Then:
 
 1. **Centre of the field, primary**: defocus a star in the centre with your imaging camera. Adjust the primary until its rings, and the secondary's shadow, are concentric. Use 1/16 turn or less at a time and re-centre the star after each touch.
 2. **Corners, secondary**: look at stars in the corners. If they are unequal, balance them with small secondary adjustments.

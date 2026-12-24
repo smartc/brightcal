@@ -35,6 +35,12 @@ pub struct Settings {
     /// Chosen mirror layout (see layouts.rs).
     pub guided_layout: String,
     pub guided_scope: crate::guided::ScopeInfo,
+    /// Star test equipment: device type -> (id, name).
+    pub star_devices: HashMap<String, (String, String)>,
+    /// Filter used for the star test, by name.
+    pub star_filter: String,
+    /// Star test exposure in seconds, 0 = the app decides.
+    pub star_exposure: f64,
 }
 
 pub const SETTINGS_VERSION: u32 = 3;
