@@ -589,6 +589,10 @@ impl StarUi {
         } else {
             let cam = self.engine.as_ref().and_then(|e| e.shown.lock().unwrap().cam.clone());
             let all_in = self.engine.as_ref().map(|e| e.devices.iter().all(|d| d.1.status().is_some())).unwrap_or(false);
+            if matches!(&cam, Some(Ok(c)) if c.eight_bit()) {
+                theme::note(ui, theme::warn(), "The camera seems to be in 8-bit mode. Faint corner stars are hard to measure that way. Disconnect below, press Setup next to the camera, choose the highest bit depth there, and connect again. You can also go on as it is.");
+                ui.add_space(8.0);
+            }
             if matches!(cam, Some(Ok(_))) && all_in {
                 self.sort_filter(s);
                 if self.go(ui, "Next: find a star") {
@@ -1275,7 +1279,7 @@ fn device_line(e: &Engine, k: Kind) -> (String, Color32) {
     if k == Kind::Camera {
         return match &e.shown.lock().unwrap().cam {
             None => ("connecting…".into(), theme::muted()),
-            Some(Ok(c)) => (format!("{} × {} px, {:.2} µm{}", c.w, c.h, c.px_um, if c.color { ", colour" } else { "" }), theme::good()),
+            Some(Ok(c)) => (format!("{} × {} px, {:.2} µm{}", c.w, c.h, c.px_um, if c.color { ", colour" } else { "" }) + if c.eight_bit() { ", 8-bit" } else { "" }, if c.eight_bit() { theme::warn() } else { theme::good() }),
             Some(Err(x)) => (x.clone(), theme::bad()),
         };
     }

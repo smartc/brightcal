@@ -12,6 +12,10 @@ use std::time::Instant;
 pub struct World {
     pub focuser: i32,
     pub best_focus: f32,
+    /// Play in the focuser's gears (steps), and how much of it the drawtube
+    /// lags behind right now: all of it after moving up, none after down.
+    pub backlash: i32,
+    pub lag: i32,
     /// Star radius (px) per focuser step.
     pub px_per_step: f32,
     pub filter: usize,
@@ -66,6 +70,8 @@ impl World {
         World {
             focuser: 12_480,
             best_focus: 12_350.0,
+            backlash: 0,
+            lag: 0,
             px_per_step: 0.021,
             filter: 0,
             angle: 90.0,
@@ -82,6 +88,11 @@ impl World {
             w,
             h,
         }
+    }
+
+    pub fn move_focuser(&mut self, d: i32) {
+        self.focuser += d;
+        self.lag = (self.lag + d).clamp(0, self.backlash);
     }
 
     /// Turn a screw. Screws sit 120° apart, and respond a little unequally.
@@ -116,7 +127,7 @@ impl World {
         let mut seed = self.seed ^ 0xA5A5;
         self.seed = self.seed.wrapping_add(0x1234_5677);
         let mut img = vec![0f32; w * h];
-        let d = (self.focuser as f32 - self.best_focus) * self.px_per_step;
+        let d = ((self.focuser - self.lag) as f32 - self.best_focus) * self.px_per_step;
         let (coma, tilt) = self.aberrations();
         let cosd = (self.target.1.to_radians().cos()) as f32;
         let mut dra = (self.ra - self.target.0) as f32;

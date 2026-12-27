@@ -118,7 +118,7 @@ pub(crate) mod win {
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, RRF_RT_REG_SZ,
     };
-    use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I2, VT_I4, VT_R8, VT_UI2, VT_VARIANT};
+    use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_I2, VT_I4, VT_R8, VT_UI2, VT_VARIANT};
 
     /// Installed ASCOM camera drivers: (ProgID, friendly name).
     pub fn drivers() -> Result<Vec<(String, String)>, String> {
@@ -297,6 +297,24 @@ pub(crate) mod win {
                 let _ = SafeArrayUnaccessData(sa);
                 out
             }
+        }
+        /// A list of texts, as an array or as a .NET list (ReadoutModes).
+        pub fn get_list(&self, name: &str) -> Result<Vec<String>, String> {
+            let v = self.get(name)?;
+            let list = unsafe {
+                let inner = &v.Anonymous.Anonymous;
+                if inner.vt != VT_DISPATCH {
+                    return self.get_strings(name);
+                }
+                Disp((*inner.Anonymous.pdispVal).clone().ok_or_else(|| format!("{name}: empty"))?)
+            };
+            let n = list.get_i32("Count")?.clamp(0, 100);
+            (0..n)
+                .map(|i| {
+                    let v = list.invoke("Item", DISPATCH_PROPERTYGET | DISPATCH_METHOD, &mut [v_i32(i)], false)?;
+                    Ok(v_string(&v).unwrap_or_default())
+                })
+                .collect()
         }
         pub fn get_str(&self, name: &str) -> Result<String, String> {
             let v = self.get(name)?;

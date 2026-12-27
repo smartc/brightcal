@@ -262,7 +262,7 @@ impl Driver for SimDev {
             Kind::Focuser => {
                 if let Some(t) = self.target {
                     let d = (t - w.focuser).clamp(-900, 900);
-                    w.focuser += d;
+                    w.move_focuser(d);
                     if w.focuser == t {
                         self.target = None;
                     }
@@ -447,6 +447,34 @@ pub struct CamInfo {
     /// Lowest, highest, current.
     pub gain: Option<(i32, i32, i32)>,
     pub color: bool,
+    /// The brightest value a pixel can have.
+    pub max_adu: u16,
+}
+
+impl CamInfo {
+    pub fn eight_bit(&self) -> bool {
+        (1..=255).contains(&self.max_adu)
+    }
+}
+
+/// Some drivers give a wrong MaxADU. If a picture has brighter pixels than
+/// `max` (the value in use), this is a better one. `wrong`: the driver's value
+/// is already known to be wrong.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn better_max(px: &[i32], bin: usize, max: u16, wrong: bool) -> Option<u16> {
+    let top = px.iter().copied().max().unwrap_or(0);
+    // binning may add pixels up: that says nothing about a single one
+    if !wrong && top <= max as i32 * (bin * bin) as i32 {
+        return None;
+    }
+    // many pixels stuck at the top of a 10, 12 or 14-bit range: that is it
+    let full = [1023, 4095, 16383].into_iter().find(|&l| l == top && px.iter().filter(|&&v| v == l).count() >= 20);
+    let new = match full {
+        Some(l) if bin == 1 => l as u16,
+        _ if top > max as i32 => 65535,
+        _ => return None,
+    };
+    (new != max).then_some(new)
 }
 
 /// x, y, width, height on the unbinned sensor.
@@ -465,7 +493,7 @@ pub struct SimCam(pub Shared, pub bool);
 impl StarCam for SimCam {
     fn info(&self) -> CamInfo {
         let w = self.0.lock().unwrap();
-        CamInfo { name: "Simulator".into(), w: w.w, h: w.h, px_um: 7.52, exp_min: 0.001, exp_max: 60.0, gain: None, color: false }
+        CamInfo { name: "Simulator".into(), w: w.w, h: w.h, px_um: 7.52, exp_min: 0.001, exp_max: 60.0, gain: None, color: false, max_adu: 65535 }
     }
     fn shoot(&mut self, roi: Option<Roi>, bin: usize, exp_s: f64, cancel: &AtomicBool) -> Result<Raw, String> {
         if cancel.load(Ordering::Relaxed) {
@@ -502,6 +530,7 @@ fn ascom_camera(id: &str, name: &str) -> Result<Box<dyn StarCam>, String> {
         (Ok(a), Ok(b), Ok(g)) if b > a => Some((a, b, g)),
         _ => None,
     };
+    let max_adu = d.get_i32("MaxADU").unwrap_or(65535).clamp(255, 65535) as u16;
     let info = CamInfo {
         name: name.into(),
         w,
@@ -511,18 +540,24 @@ fn ascom_camera(id: &str, name: &str) -> Result<Box<dyn StarCam>, String> {
         exp_max: d.get_f64("ExposureMax").unwrap_or(60.0),
         gain,
         color: sensor != crate::ascom::Sensor::Mono,
+        max_adu,
     };
-    let max_adu = d.get_i32("MaxADU").unwrap_or(65535).clamp(255, 65535) as u16;
     let max_bin = d.get_i32("MaxBinX").unwrap_or(1).max(1) as usize;
     crate::log::log(&format!("star camera: {info:?} MaxADU {max_adu} MaxBin {max_bin}"));
-    Ok(Box::new(AscomCam { d, info, max_adu, max_bin, crop_ok: true, bin_ok: true }))
+    // some drivers offer the bit depth here
+    match d.get_list("ReadoutModes") {
+        Ok(m) => crate::log::log(&format!("star camera: readout modes {m:?}, now {:?}", d.get_i32("ReadoutMode"))),
+        Err(e) => crate::log::log(&format!("star camera: no readout modes ({e})")),
+    }
+    Ok(Box::new(AscomCam { d, info, max_wrong: false, max_bin, crop_ok: true, bin_ok: true }))
 }
 
 #[cfg(windows)]
 struct AscomCam {
     d: Disp,
     info: CamInfo,
-    max_adu: u16,
+    /// The pictures showed that the driver's MaxADU is wrong.
+    max_wrong: bool,
     max_bin: usize,
     /// The driver accepts partial frames / binning (found out by trying).
     crop_ok: bool,
@@ -562,6 +597,11 @@ impl AscomCam {
             std::thread::sleep(Duration::from_millis(15));
         }
         let (px, nx, ny, planes) = win::image_array(d)?;
+        if let Some(m) = better_max(&px, bin, self.info.max_adu, self.max_wrong) {
+            crate::log::log(&format!("star camera: the driver's highest value is {}, but the picture says {m}", self.info.max_adu));
+            self.info.max_adu = m;
+            self.max_wrong = true;
+        }
         let (mut w, mut h, mut bin, mut data) = (nx, ny, bin, Vec::new());
         if planes >= 3 {
             let n = nx * ny;
@@ -587,7 +627,7 @@ impl AscomCam {
             full_w: self.info.w / bin,
             full_h: self.info.h / bin,
             bin,
-            max: self.max_adu,
+            max: self.info.max_adu,
             data,
             t0,
         };
@@ -662,6 +702,35 @@ pub fn crop(raw: &Raw, r: Roi) -> Raw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_highest_value_is_noticed() {
+        // honest 8-bit and 16-bit cameras are left alone
+        assert_eq!(better_max(&[3, 255, 255], 1, 255, false), None);
+        assert_eq!(better_max(&[900, 40_000], 1, 65535, false), None);
+        // 2x2 binning that adds up is no proof
+        assert_eq!(better_max(&[900], 2, 255, false), None);
+        // 16-bit pictures from a driver that says 255
+        assert_eq!(better_max(&[30, 900], 1, 255, false), Some(65535));
+        assert_eq!(better_max(&[1100], 2, 255, false), Some(65535));
+        // a 12-bit camera shows its real top once something is overexposed
+        assert_eq!(better_max(&[4095; 30], 1, 255, false), Some(4095));
+        assert_eq!(better_max(&[4095; 30], 1, 65535, true), Some(4095));
+        assert_eq!(better_max(&[4095; 30], 1, 4095, true), None);
+        // but a brighter picture later overrules that
+        assert_eq!(better_max(&[20_000], 1, 4095, true), Some(65535));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs an ASCOM camera driver: BRIGHTCAL_TEST_CAMERA=<id>"]
+    fn readout_modes_can_be_read() {
+        win::com_init();
+        let d = Disp::create(&std::env::var("BRIGHTCAL_TEST_CAMERA").unwrap()).unwrap();
+        let m = d.get_list("ReadoutModes");
+        println!("{m:?}");
+        assert!(!m.unwrap().is_empty());
+    }
     use crate::star_sim::World;
 
     #[test]
