@@ -5,7 +5,7 @@
 use crate::guided::{self as g, KnobMaps, KnobResponse, Pass, TurnEntry, V2};
 use crate::layouts::{Layout, Mirror};
 use crate::star::mag;
-use crate::star_engine::{Answer, Engine, Job, Learned, Reading, CENTRE_R};
+use crate::star_engine::{Answer, Engine, Job, Learned, Reading, CENTRE_R, RING_OK};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -84,6 +84,9 @@ pub struct Session {
     pub corner_stars: usize,
     /// Reading on the other side of focus at the final check.
     pub other_side: Option<V2>,
+    /// Only one side of focus is looked at, by choice or for lack of travel:
+    /// `own` is not known.
+    pub one_side: bool,
     pub learned: Learned,
     /// Stretch of the centre star on this and the other side of focus.
     pub stretch: [Option<V2>; 2],
@@ -134,6 +137,18 @@ enum Wait {
     Other,
 }
 
+/// How far the Find step has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Stage {
+    /// No star yet.
+    #[default]
+    Star,
+    /// The star is found and centred. Nothing was defocused.
+    Centred,
+    /// Looked for a ring: there is none, or not of a useful size (radius, px).
+    NoRing(Option<f32>),
+}
+
 pub struct Flow {
     pub s: Session,
     pub recipe: Recipe,
@@ -150,6 +165,11 @@ pub struct Flow {
     /// The turn was confirmed and its reading is still to come.
     turned: Option<(Ask, Option<V2>)>,
     pub ready: bool,
+    pub stage: Stage,
+    /// The queued jobs find and centre the star.
+    finding: bool,
+    /// Radius (px) of the ring the test goes on with.
+    pub ring: Option<f32>,
     pub dirty: bool,
     pub stamp: fn() -> String,
 }
@@ -170,6 +190,9 @@ impl Flow {
             warn: None,
             turned: None,
             ready: false,
+            stage: Stage::Star,
+            finding: false,
+            ring: None,
             dirty: false,
             stamp,
         }
@@ -213,7 +236,22 @@ impl Flow {
     pub fn run(&mut self, e: &mut Engine, jobs: &[Job]) {
         self.chores = jobs.iter().cloned().collect();
         self.error = None;
+        self.finding = false;
         self.next_chore(e);
+    }
+    /// Find and centre the star. Then the person is asked how to go on.
+    pub fn find_star(&mut self, e: &mut Engine, jobs: &[Job]) {
+        self.stage = Stage::Star;
+        self.run(e, jobs);
+        self.finding = true;
+    }
+    /// Go on with the star as it is, if it is a ring.
+    pub fn check_ring(&mut self, e: &mut Engine) {
+        self.run(e, &[Job::Look]);
+    }
+    /// Let the app make the star a ring.
+    pub fn defocus(&mut self, e: &mut Engine) {
+        self.run(e, &[Job::Defocus(CENTRE_R), Job::Look]);
     }
     fn next_chore(&mut self, e: &mut Engine) {
         if let Some(j) = self.chores.pop_front() {
@@ -230,12 +268,34 @@ impl Flow {
         self.error = None;
         match self.last {
             Some(Wait::Read(m)) => self.read(e, m),
+            // the first of the two sides failed: that one again
+            Some(Wait::Other) if self.now.is_none() => self.wait = Some((e.ask(Job::Measure), Wait::Other)),
             Some(Wait::Other) => self.wait = Some((e.ask(Job::OtherSide), Wait::Other)),
             _ => {}
         }
     }
     pub fn can_retry(&self) -> bool {
         matches!(self.last, Some(Wait::Read(_) | Wait::Other))
+    }
+
+    /// Can the look at the other side of focus be left out after an error?
+    pub fn can_skip(&self) -> bool {
+        self.error.is_some() && self.last == Some(Wait::Other) && self.now.is_some()
+    }
+    /// Go on with this side of focus only.
+    pub fn skip_other(&mut self) {
+        self.error = None;
+        self.s.one_side = true;
+        self.dirty = true;
+        if self.s.step == Step::Check {
+            return;
+        }
+        if let Some((m, r)) = self.now.take() {
+            self.s.stretch = [Some(r.stretch), None];
+            self.s.centre = Some(r);
+            self.s.start_centre.get_or_insert(r.v);
+            self.reading(m, r);
+        }
     }
 
     /// Go to a step and start what it needs.
@@ -249,6 +309,11 @@ impl Flow {
         self.now = None;
         self.last = None;
         self.ready = false;
+        self.stage = Stage::Star;
+        self.finding = false;
+        if step == Step::Find {
+            self.ring = None;
+        }
         self.chores.clear();
         self.wait = None;
         self.dirty = true;
@@ -262,6 +327,16 @@ impl Flow {
         let maps: Vec<KnobResponse> = self.s.knobs.get(m).iter().flatten().cloned().collect();
         let turned = turned_since(self.s.maps_for.1, angle);
         maps.len() == self.layout.mirror(m).screws.len() && !turned && self.s.maps_for.0 == self.layout.id && maps.iter().filter(|k| k.usable()).count() >= 2
+    }
+
+    /// Look at one side of focus or at both. Say so before `begin` or `relearn`.
+    pub fn choose_sides(&mut self, both: bool) {
+        self.s.one_side = !both;
+        if !both {
+            self.s.own = None;
+            self.s.other_side = None;
+        }
+        self.dirty = true;
     }
 
     /// Throw away what is known about a mirror's screws and learn them.
@@ -289,7 +364,7 @@ impl Flow {
     fn start_reading(&mut self, e: &mut Engine, m: Mirror) {
         // once per star test, see how much of the shadow's offset is the
         // telescope's own (needs a focuser to go through focus)
-        if m == self.recipe.centre && self.s.own.is_none() && e.device(crate::rig::Kind::Focuser).is_some() {
+        if m == self.recipe.centre && self.s.own.is_none() && !self.s.one_side && e.device(crate::rig::Kind::Focuser).is_some() {
             self.chores.clear();
             self.now = None;
             self.wait = Some((e.ask(Job::Measure), Wait::Other));
@@ -341,9 +416,27 @@ impl Flow {
         match (w, r) {
             (_, Err(t)) => {
                 self.chores.clear();
+                self.finding = false;
                 self.error = Some(t);
             }
-            (Wait::Chore, Ok(_)) => self.next_chore(e),
+            (Wait::Chore, Ok(Answer::Ring(r))) => match r.filter(|r| RING_OK.contains(r)) {
+                Some(r) => {
+                    self.goto(Step::Learn, None);
+                    self.ring = Some(r);
+                }
+                None => self.stage = Stage::NoRing(r),
+            },
+            (Wait::Chore, Ok(_)) => {
+                self.next_chore(e);
+                if self.finding && self.wait.is_none() {
+                    self.finding = false;
+                    self.stage = Stage::Centred;
+                }
+            }
+            (Wait::Other, Ok(Answer::NoRoom { need, max })) => {
+                self.skip_other();
+                self.warn = Some(format!("The focuser can't reach the other side of focus: it would have to go to {need}, but it can only go from 0 to {max}. Going on with this side only. A small offset of the telescope's own can't be told apart from the mirrors' aim this way."));
+            }
             (Wait::Other, Ok(Answer::Reading(r))) => self.other(e, r),
             (Wait::Read(m), Ok(Answer::Reading(mut r))) => {
                 let own = self.s.own.unwrap_or_default();
@@ -542,7 +635,7 @@ fn turned_since(then: Option<f64>, now: Option<f64>) -> bool {
     }
 }
 
-/// The usual way from a star on the sensor to a defocused, centred star.
+/// The usual way to a centred star. The focuser is left alone.
 pub fn prepare_jobs(e: &Engine, filter: Option<usize>) -> Vec<Job> {
     let mut v = Vec::new();
     if let (Some(f), Some(_)) = (filter, e.device(crate::rig::Kind::FilterWheel)) {
@@ -552,15 +645,12 @@ pub fn prepare_jobs(e: &Engine, filter: Option<usize>) -> Vec<Job> {
     if e.device(crate::rig::Kind::Mount).is_some() {
         v.push(Job::Centre);
     }
-    if e.device(crate::rig::Kind::Focuser).is_some() {
-        v.push(Job::Defocus(CENTRE_R));
-    }
     v
 }
 
 /// `--selftest-star [seed]` and the tests: the whole star test on the
 /// simulated sky, doing every turn that is asked for. Returns what happened.
-pub fn selftest(seed: u64, air: f32, secondary_first: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn selftest(seed: u64, air: f32, secondary_first: bool, both: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
     use crate::rig::{Kind, SIM};
     use crate::star_sim::World;
     use std::sync::{Arc, Mutex};
@@ -618,14 +708,25 @@ pub fn selftest(seed: u64, air: f32, secondary_first: bool, say: &mut dyn FnMut(
     let t = world.lock().unwrap().target;
     let mut jobs = vec![Job::GoTo { ra: t.0, dec: t.1 }];
     jobs.extend(prepare_jobs(&e, Some(3)));
-    f.run(&mut e, &jobs);
+    f.goto(Step::Find, None);
+    f.find_star(&mut e, &jobs);
     settle(&mut f, &mut e, say)?;
+    f.check_ring(&mut e);
+    settle(&mut f, &mut e, say)?;
+    if f.s.step == Step::Find {
+        f.defocus(&mut e);
+        settle(&mut f, &mut e, say)?;
+    }
+    if f.s.step != Step::Learn {
+        return Err("no ring after defocusing".into());
+    }
     if secondary_first {
         f.goto(Step::Corners, None);
         f.relearn(&mut e, Mirror::Secondary, Some(90.0));
         settle(&mut f, &mut e, say)?;
     }
     f.goto(Step::Learn, None);
+    f.choose_sides(both);
     f.relearn(&mut e, Mirror::Primary, Some(90.0));
     settle(&mut f, &mut e, say)?;
     for round in 0..4 {
@@ -649,8 +750,12 @@ pub fn selftest(seed: u64, air: f32, secondary_first: bool, say: &mut dyn FnMut(
             break;
         }
     }
-    f.check_other_side(&mut e);
-    settle(&mut f, &mut e, say)?;
+    if both {
+        f.check_other_side(&mut e);
+        settle(&mut f, &mut e, say)?;
+    } else if f.s.own.is_some() || f.s.other_side.is_some() {
+        return Err("looked at the other side of focus unasked".into());
+    }
     let w = world.lock().unwrap();
     say(format!("{turns} turns, {:.0} s; left over: primary {:.2}, secondary {:.2} (started near 1)", t0.elapsed().as_secs_f32(), mag(w.primary), mag(w.secondary)));
     if !f.all_good() {
@@ -667,14 +772,78 @@ mod tests {
     #[test]
     fn a_whole_star_test_ends_collimated() {
         let mut log = Vec::new();
-        let r = super::selftest(11, 0.0, false, &mut |s| log.push(s));
+        let r = super::selftest(11, 0.0, false, true, &mut |s| log.push(s));
         assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
+    }
+
+    /// The first night on a real telescope: the star was a ring already, and
+    /// the focuser had no room on the other side of focus.
+    #[test]
+    fn a_ring_without_room_on_the_other_side_goes_on() {
+        use super::*;
+        use crate::rig::{Kind, SIM};
+        use crate::star_sim::World;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let mut w = World::new(11);
+        (w.ra, w.dec) = w.target;
+        w.best_focus = 1_000.0;
+        w.focuser = (1_000.0 + 50.0 / w.px_per_step) as i32;
+        let start = w.focuser;
+        let world = Arc::new(Mutex::new(w));
+        let all: Vec<_> = Kind::ALL.iter().map(|k| (*k, SIM.to_string(), "Simulator".to_string())).collect();
+        let mut e = Engine::start(&all, Learned::default(), 1624.0, world.clone(), false, || {});
+        e.live.store(false, std::sync::atomic::Ordering::Relaxed);
+        while Kind::ALL.iter().skip(1).any(|k| e.state(*k).is_none()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let wait = |f: &mut Flow, e: &mut Engine| {
+            let t = std::time::Instant::now();
+            while f.busy() {
+                f.tick(e);
+                assert!(t.elapsed().as_secs() < 60, "too slow");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(f.error, None);
+        };
+        let mut f = Flow::new(Session::default(), crate::layouts::builtin().remove(0), || "20261227_000000Z".into());
+        f.goto(Step::Find, None);
+        let jobs = prepare_jobs(&e, None);
+        f.find_star(&mut e, &jobs);
+        wait(&mut f, &mut e);
+        assert_eq!(f.stage, Stage::Centred);
+        f.check_ring(&mut e);
+        wait(&mut f, &mut e);
+        assert_eq!(f.s.step, Step::Learn);
+        assert_eq!(world.lock().unwrap().focuser, start);
+        // one side by choice: a reading, and the focuser is left alone
+        f.choose_sides(false);
+        f.relearn(&mut e, Mirror::Primary, Some(90.0));
+        wait(&mut f, &mut e);
+        assert!(f.ask.is_some() && f.warn.is_none() && f.s.own.is_none());
+        assert_eq!(world.lock().unwrap().focuser, start);
+        assert_eq!(e.learned.lock().unwrap().focus, None);
+        // both sides, but there is no room
+        f.goto(Step::Learn, None);
+        f.choose_sides(true);
+        f.relearn(&mut e, Mirror::Primary, Some(90.0));
+        wait(&mut f, &mut e);
+        assert!(f.s.one_side && f.s.own.is_none());
+        assert!(f.warn.as_ref().unwrap().contains("other side of focus"), "{:?}", f.warn);
+        assert!(f.ask.is_some(), "the first screw is asked for");
     }
 
     #[test]
     fn the_secondary_can_go_first() {
         let mut log = Vec::new();
-        let r = super::selftest(5, 1.0, true, &mut |s| log.push(s));
+        let r = super::selftest(5, 1.0, true, true, &mut |s| log.push(s));
+        assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
+    }
+
+    #[test]
+    fn one_side_of_focus_is_enough_to_collimate() {
+        let mut log = Vec::new();
+        let r = super::selftest(11, 0.0, false, false, &mut |s| log.push(s));
         assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
     }
 }

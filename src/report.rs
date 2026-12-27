@@ -417,6 +417,8 @@ pub struct StarReport {
     pub own: Option<f32>,
     /// Reading on the other side of focus (percent).
     pub other_side: Option<f32>,
+    /// The other side of focus could not be looked at.
+    pub one_side: bool,
     pub corner_stars: usize,
     pub log: Vec<TurnEntry>,
     pub passes: Vec<crate::guided::Pass>,
@@ -458,6 +460,9 @@ pub fn star_layout(d: &StarReport) -> (Vec<Page>, Vec<Img>) {
     }
     if let Some(v) = d.other_side {
         pen.kv("Other side of focus", &format!("{v:.1} %"));
+    }
+    if d.one_side {
+        pen.kv("One side of focus", "the other side was not measured, so the telescope's own offset may be in the readings");
     }
     if let Some(v) = d.own {
         pen.kv("Taken out", &format!("{v:.1} %: the shadow's own offset, which flips from one side of focus to the other"));

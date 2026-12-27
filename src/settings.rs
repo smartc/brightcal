@@ -39,6 +39,8 @@ pub struct Settings {
     pub star_devices: HashMap<String, (String, String)>,
     /// Filter used for the star test, by name.
     pub star_filter: String,
+    /// Star test: look at both sides of focus, not only the one the star is on.
+    pub star_both_sides: bool,
     /// Star test exposure in seconds, 0 = the app decides.
     pub star_exposure: f64,
 }

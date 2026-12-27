@@ -17,6 +17,9 @@ use std::time::Duration;
 /// Star radius (px on the sensor) aimed for at the centre and for the corners.
 pub const CENTRE_R: f32 = 50.0;
 pub const CORNER_R: f32 = 32.0;
+/// A star that is already a ring of about this size (radius, px) is used as
+/// it is: readings are put on one scale, so the exact size doesn't matter.
+pub const RING_OK: std::ops::RangeInclusive<f32> = 30.0..=140.0;
 /// How far (share of the frame's height) the star may sit from the middle.
 const CENTRED: f32 = 0.05;
 
@@ -36,6 +39,8 @@ pub enum Job {
     Centre,
     /// Move the mount by hand-control steps (arcsec).
     Nudge(f64, f64),
+    /// Is the star a ring already? The focuser is not touched.
+    Look,
     /// Make the star a ring of about this radius (px).
     Defocus(f32),
     /// Go to the focus position.
@@ -57,6 +62,11 @@ pub enum Answer {
     Done,
     Reading(Reading),
     Corners(Field),
+    /// Radius (px) of the ring the star makes, if it is one.
+    Ring(Option<f32>),
+    /// The other side of focus is out of the focuser's reach: the position
+    /// needed, and the end of travel (from 0).
+    NoRoom { need: i32, max: i32 },
 }
 
 /// A settled reading of the centre star.
@@ -164,6 +174,7 @@ impl Engine {
             learned: learned2,
             cancel: cancel2,
             star: None,
+            size: CENTRE_R,
             exp: 1.0,
             by_hand,
             own_exposure: false,
@@ -254,6 +265,8 @@ struct Worker {
     learned: Arc<Mutex<Learned>>,
     cancel: Arc<AtomicBool>,
     star: Option<Star>,
+    /// Star radius (px) kept for the centre star.
+    size: f32,
     exp: f64,
     by_hand: Arc<Mutex<Option<f64>>>,
     /// Defocusing: the star's brightness changes, so the app sets the exposure.
@@ -374,7 +387,9 @@ impl Worker {
             Job::Defocus(r) => {
                 self.need_star()?;
                 self.defocus(*r)?;
+                self.size = *r;
             }
+            Job::Look => return self.look().map(Answer::Ring),
             Job::Focus => {
                 let Some((p, _)) = self.focus() else { return Err("The focus position is not known yet.".into()) };
                 self.doing("Going back to focus");
@@ -400,10 +415,20 @@ impl Worker {
             }
             Job::Measure => return self.measure().map(Answer::Reading),
             Job::OtherSide => {
-                let (p0, k) = self.focus().ok_or("The focus position is not known yet.")?;
-                let here = self.focuser_pos()?.0;
+                let (p0, k) = match self.focus() {
+                    Some(f) => f,
+                    None => self.learn_focus()?,
+                };
+                let (here, max, _) = self.focuser_pos()?;
+                let there = (2.0 * p0 - here as f32).round() as i32;
+                // a little spare: the star's size is trimmed over there
+                let spare = ((there - here).abs() as f32 * 0.03) as i32;
+                if there - spare < 0 || there + spare > max {
+                    crate::log::log(&format!("star: focus {p0:.0}, now at {here}: no room for {there} (0 to {max})"));
+                    return Ok(Answer::NoRoom { need: there, max });
+                }
                 self.doing("Going to the other side of focus");
-                self.focus_to((2.0 * p0 - here as f32).round() as i32)?;
+                self.focus_to(there)?;
                 let r = self.measure();
                 // always come back, also when the reading failed
                 self.doing("Coming back");
@@ -445,7 +470,7 @@ impl Worker {
     fn focus_to(&self, p: i32) -> Res<()> {
         let (_, max, _) = self.focuser_pos()?;
         if p < 0 || p > max {
-            return Err("The focuser has run out of travel.".into());
+            return Err(format!("The focuser has run out of travel: it would have to go to {p}, but it can only go from 0 to {max}."));
         }
         self.fresh.set(true);
         self.dev(Kind::Focuser).unwrap().go(Cmd::Move(p), Duration::from_secs(180), &self.cancel)?;
@@ -771,13 +796,97 @@ impl Worker {
         Err("The star's size did not follow the focuser. Is it the right focuser, and does the drawtube move?".into())
     }
 
+    /// Is the star a ring already? If so its size is kept from now on.
+    fn look(&mut self) -> Res<Option<f32>> {
+        self.need_star()?;
+        self.doing("Checking whether the star is a ring");
+        self.expose()?;
+        let mut rs: Vec<f32> = Vec::new();
+        for _ in 0..5 {
+            let (raw, d) = self.crop_frame()?;
+            if let Some(d) = d.filter(|d| d.coverage > 0.7 && d.snr > 4.0) {
+                rs.push(d.r * raw.bin as f32);
+            }
+        }
+        if rs.len() < 3 {
+            return Ok(None);
+        }
+        rs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let r = rs[rs.len() / 2];
+        if RING_OK.contains(&r) {
+            self.size = r;
+            // a focus position from an earlier night must fit this ring
+            if let (Some((p0, k)), Ok((pos, ..))) = (self.focus(), self.focuser_pos()) {
+                if (((pos as f32 - p0) * k).abs() - r).abs() > 0.15 * r {
+                    self.learned.lock().unwrap().focus = None;
+                }
+            }
+        }
+        Ok(Some(r))
+    }
+
+    /// Radius of the star's ring here, from a few frames.
+    fn ring_size(&mut self) -> Res<f32> {
+        self.expose()?;
+        let mut rs = Vec::new();
+        for _ in 0..5 {
+            self.crop_frame()?;
+            rs.push(self.star.unwrap().r);
+        }
+        rs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        Ok(rs[2])
+    }
+
+    /// Work out where focus is from a ring, with small moves, and come back.
+    fn learn_focus(&mut self) -> Res<(f32, f32)> {
+        self.doing("Finding out where focus is (small focuser moves)");
+        let (here, max, step_um) = self.focuser_pos()?;
+        let r0 = self.ring_size()?;
+        // Start small. A size change this small can't have gone through focus.
+        let mut hop = step_um.map(|u| 200.0 / u).unwrap_or(20.0).clamp(5.0, 1500.0) as i32;
+        let mut found = None;
+        for _ in 0..10 {
+            let to = if here + hop <= max { here + hop } else { here - hop };
+            if to < 0 {
+                break;
+            }
+            self.focus_to(to)?;
+            let r = self.ring_size();
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    self.cancel_check()?;
+                    self.focus_to(here)?;
+                    return Err(e);
+                }
+            };
+            if (r - r0).abs() >= 0.1 * r0 {
+                found = star::focus_from(here as f32, r0, to as f32, r);
+                break;
+            }
+            hop *= 2;
+        }
+        self.focus_to(here)?;
+        if let Some(s) = &mut self.star {
+            s.r = r0;
+        }
+        let f = found.ok_or("The star's size did not follow the focuser. Is it the right focuser, and does the drawtube move?")?;
+        crate::log::log(&format!("star: focus near {:.0}, {:.4} px per step", f.0, f.1));
+        self.learned.lock().unwrap().focus = Some(f);
+        Ok(f)
+    }
+
     /// Bring the star back to size if a screw changed the focus.
     fn hold_size(&mut self, target: f32) -> Res<()> {
         let r = self.star.map(|s| s.r).unwrap_or(target);
         if (r - target).abs() < 0.15 * target {
             return Ok(());
         }
-        let Some((p0, k)) = self.focus() else { return self.defocus(target) };
+        let (p0, k) = match self.focus() {
+            Some(f) => f,
+            None if r >= *RING_OK.start() => self.learn_focus()?,
+            None => return self.defocus(target),
+        };
         let pos = self.focuser_pos()?.0 as f32;
         // px per step stays; the focus itself has shifted
         let side = k.abs() * if pos >= p0 { 1.0 } else { -1.0 };
@@ -802,7 +911,7 @@ impl Worker {
             self.centre()?;
         }
         if has_focuser {
-            self.hold_size(CENTRE_R)?;
+            self.hold_size(self.size)?;
         }
         self.expose()?;
         self.doing("Measuring");
@@ -1014,6 +1123,68 @@ mod tests {
 
         assert_eq!(wait(&mut e, Job::Focus), Ok(Answer::Done));
         assert!((world.lock().unwrap().focuser - 12_350).abs() < 150);
+    }
+
+    /// Everything connected, on the star, focused `px` away from focus.
+    fn on_star(seed: u64, px: f32) -> (Shared, Engine) {
+        let world = Arc::new(Mutex::new(World::new(seed)));
+        {
+            let mut w = world.lock().unwrap();
+            (w.ra, w.dec) = w.target;
+            w.focuser = (w.best_focus + px / w.px_per_step) as i32;
+        }
+        let e = Engine::start(&all_sim(), Learned::default(), 1624.0, world.clone(), false, || {});
+        e.live.store(false, Ordering::Relaxed);
+        while Kind::ALL.iter().skip(1).any(|k| e.state(*k).is_none()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (world, e)
+    }
+
+    #[test]
+    fn a_ring_is_used_as_it_is() {
+        for px in [70.0, -70.0] {
+            let (world, mut e) = on_star(11, px);
+            let start = world.lock().unwrap().focuser;
+            assert_eq!(wait(&mut e, Job::Centre), Ok(Answer::Done));
+            let a = wait(&mut e, Job::Look);
+            assert!(matches!(a, Ok(Answer::Ring(Some(r))) if (r - 70.0).abs() < 7.0), "{a:?}");
+            assert!(matches!(wait(&mut e, Job::Measure), Ok(Answer::Reading(_))));
+            // neither of them moved the focuser
+            assert_eq!(world.lock().unwrap().focuser, start);
+            // focus is found from the ring, on either side of it
+            let b = wait(&mut e, Job::OtherSide);
+            assert!(matches!(b, Ok(Answer::Reading(_))), "{b:?}");
+            assert_eq!(world.lock().unwrap().focuser, start);
+            let (p0, _) = e.learned.lock().unwrap().focus.unwrap();
+            assert!((p0 - 12_350.0).abs() < 400.0, "focus {p0}");
+        }
+    }
+
+    #[test]
+    fn a_sharp_star_is_not_a_ring() {
+        let (world, mut e) = on_star(11, 2.0);
+        let start = world.lock().unwrap().focuser;
+        let a = wait(&mut e, Job::Look);
+        assert!(matches!(a, Ok(Answer::Ring(r)) if r.map(|r| !RING_OK.contains(&r)).unwrap_or(true)), "{a:?}");
+        assert_eq!(world.lock().unwrap().focuser, start);
+    }
+
+    #[test]
+    fn no_room_on_the_other_side_is_not_an_error() {
+        let (world, mut e) = on_star(11, 50.0);
+        {
+            // focus is close to the inner end of the focuser's travel
+            let mut w = world.lock().unwrap();
+            w.best_focus = 1_000.0;
+            w.focuser = (1_000.0 + 50.0 / w.px_per_step) as i32;
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let start = world.lock().unwrap().focuser;
+        assert!(matches!(wait(&mut e, Job::Look), Ok(Answer::Ring(Some(_)))));
+        let a = wait(&mut e, Job::OtherSide);
+        assert!(matches!(a, Ok(Answer::NoRoom { need, .. }) if need < 0), "{a:?}");
+        assert_eq!(world.lock().unwrap().focuser, start);
     }
 
     #[test]

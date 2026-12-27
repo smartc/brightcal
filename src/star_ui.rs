@@ -9,8 +9,8 @@ use crate::report::{Img, Page, StarReport};
 use crate::rig::{Kind, MountState, State, SIM};
 use crate::settings::Settings;
 use crate::star::{self, mag};
-use crate::star_engine::{Choice, Engine, Job, Learned, Picture, CENTRE_R};
-use crate::star_flow::{self as flow, Flow, Session, Step};
+use crate::star_engine::{Choice, Engine, Job, Learned, Picture, RING_OK};
+use crate::star_flow::{self as flow, Flow, Session, Stage, Step};
 use crate::star_sim::{Shared, World};
 use crate::theme;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Stroke};
@@ -581,7 +581,7 @@ impl StarUi {
                     self.refresh();
                 }
             });
-            more(ui, "Before you start", "Connect the same devices in your imaging program first if you like, but most camera drivers only allow one program at a time: disconnect the camera there. Stop autoguiding: an off-axis guider can't see a star out of focus. Start roughly in focus, with the telescope cooled to the outside temperature.");
+            more(ui, "Before you start", "Connect the same devices in your imaging program first if you like, but most camera drivers only allow one program at a time: disconnect the camera there. Stop autoguiding: an off-axis guider can't see a star out of focus. Start with the star sharp or already defocused to a ring, with the telescope cooled to the outside temperature.");
             ui.add_space(12.0);
             if theme::link(ui, "Back to the start") {
                 return Out::Leave;
@@ -621,23 +621,15 @@ impl StarUi {
     }
 
     fn find(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
-        lead(ui, "A bright star in the middle of the picture, defocused until it is a ring about 100 px wide.");
+        self.locks_loose = false;
+        lead(ui, "A bright star in the middle of the picture, defocused until it is a ring about 100 px wide. If it is a ring already, it is used as it is.");
         ui.add_space(8.0);
         if self.working(ui) {
             return;
         }
         let failed = self.trouble(ui);
-        let live_r = self.engine.as_ref().and_then(|e| e.shown.lock().unwrap().live_r).unwrap_or(0.0);
-        let ready = !failed && (0.7 * CENTRE_R..2.2 * CENTRE_R).contains(&live_r);
-        if ready {
-            theme::note(ui, theme::good(), "The star is defocused and being followed.");
-            ui.add_space(8.0);
-            if self.go(ui, "Next: learn the screws") {
-                self.locks_loose = false;
-                self.flow.goto(Step::Learn, None);
-                return;
-            }
-            ui.add_space(10.0);
+        if self.flow.stage != Stage::Star {
+            return self.ring(ui, failed);
         }
         // the filter
         if let Some(State::FilterWheel { names, .. }) = self.engine.as_ref().and_then(|e| e.state(Kind::FilterWheel)) {
@@ -684,16 +676,10 @@ impl StarUi {
             _ => theme::note(ui, theme::accent(), "No mount to steer: point the telescope at a bright star, high up, and keep it tracking."),
         }
         let Some(e) = &mut self.engine else { return };
-        let by_hand = e.device(Kind::Focuser).is_none();
-        if by_hand {
-            theme::note(ui, theme::accent(), format!("No focuser to steer: defocus by hand until the star is about 100 px wide. Now: {:.0} px.", 2.0 * live_r));
-            ui.add_space(6.0);
-        }
         let mut jobs = flow::prepare_jobs(e, self.filter);
         if let Some(p) = picked {
-            let label = format!("Go to {}, centre and defocus", p.0);
-            let hit = if ready { theme::secondary(ui, &label) } else { self.go(ui, &label) };
-            if hit {
+            let label = format!("Go to {} and centre it", p.0);
+            if self.go(ui, &label) {
                 self.flow.s.star = p.0.into();
                 jobs.insert(0, Job::GoTo { ra: p.1, dec: p.2 });
                 if self.sim(s) {
@@ -701,19 +687,79 @@ impl StarUi {
                     let mut w = self.world.lock().unwrap();
                     w.target = (p.1, p.2);
                 }
-                self.flow.run(self.engine.as_mut().unwrap(), &jobs);
+                self.flow.find_star(self.engine.as_mut().unwrap(), &jobs);
                 return;
             }
             ui.add_space(4.0);
         }
-        let label = if by_hand { "Find the star" } else { "Use the star in the picture" };
-        let hit = if picked.is_some() || ready { theme::secondary(ui, label) } else { self.go(ui, label) };
+        let label = "Use the star in the picture";
+        let hit = if picked.is_some() { theme::secondary(ui, label) } else { self.go(ui, label) };
         if hit {
-            self.flow.run(self.engine.as_mut().unwrap(), &jobs);
+            self.flow.find_star(self.engine.as_mut().unwrap(), &jobs);
             return;
         }
         if mount.map(|m| m.can_slew && !m.parked).unwrap_or(false) {
             self.arrows(ui);
+        }
+    }
+
+    /// The star is centred: go on with it as it is, or defocus it first.
+    fn ring(&mut self, ui: &mut egui::Ui, failed: bool) {
+        let focuser = self.has(Kind::Focuser);
+        let live_r = self.engine.as_ref().and_then(|e| e.shown.lock().unwrap().live_r).unwrap_or(0.0);
+        let (lo, hi) = (2.0 * RING_OK.start(), 2.0 * RING_OK.end());
+        match self.flow.stage {
+            Stage::NoRing(r) => {
+                match r {
+                    Some(r) => theme::note(ui, theme::warn(), format!("The ring is {:.0} px wide. It should be between {lo:.0} and {hi:.0} px.", 2.0 * r)),
+                    None => theme::note(ui, theme::warn(), "No ring found: the star looks sharp, or too faint."),
+                }
+                ui.add_space(8.0);
+                instruction(ui, "Defocus the star");
+                if focuser {
+                    lead(ui, "Let BrightCAL move the focuser, or do it yourself and check again.");
+                    ui.add_space(8.0);
+                    if self.go(ui, "Let BrightCAL defocus it") {
+                        self.flow.defocus(self.engine.as_mut().unwrap());
+                        return;
+                    }
+                } else {
+                    lead(ui, "Move the focuser until the star is a ring about 100 px wide, then check again.");
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Star now: about {:.0} px wide", 2.0 * live_r)).size(15.0));
+                if focuser {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("By hand, steps:").color(theme::muted()));
+                        for n in [-500, -100, 100, 500] {
+                            if ui.button(format!("{n:+}")).clicked() {
+                                self.flow.run(self.engine.as_mut().unwrap(), &[Job::Step(n)]);
+                            }
+                        }
+                    });
+                }
+                if theme::secondary(ui, "I defocused it, check again") {
+                    self.flow.check_ring(self.engine.as_mut().unwrap());
+                    return;
+                }
+            }
+            _ => {
+                if !failed {
+                    theme::note(ui, theme::good(), "The star is found and being followed.");
+                    ui.add_space(8.0);
+                }
+                instruction(ui, "Ready to go on to defocusing?");
+                lead(ui, "The app first checks whether the star is a ring already. If it is, the focuser stays where it is. If not, you choose who defocuses it.");
+                ui.add_space(8.0);
+                if self.go(ui, "Go on: check for a ring") {
+                    self.flow.check_ring(self.engine.as_mut().unwrap());
+                    return;
+                }
+            }
+        }
+        ui.add_space(6.0);
+        if theme::link(ui, "Choose another star") {
+            self.flow.goto(Step::Find, None);
         }
     }
 
@@ -744,6 +790,10 @@ impl StarUi {
         if self.flow.ready {
             return self.adjust(ui, s);
         }
+        if let Some(r) = self.flow.ring {
+            theme::note(ui, theme::good(), format!("Ring found, {:.0} px wide. The app keeps it at this size.", 2.0 * r));
+            ui.add_space(8.0);
+        }
         let locks = self.flow.layout.mirror(m).screws.iter().any(|x| x.lock);
         if locks && !self.locks_loose {
             instruction(ui, "Loosen all the small lock screws on the primary");
@@ -760,23 +810,52 @@ impl StarUi {
             instruction(ui, "Your screws are known from last time");
             lead(ui, "The camera is at the same angle, so what each screw does still holds. Each turn is checked anyway.");
             ui.add_space(8.0);
+            self.sides(ui, s);
             if self.go(ui, "Use what was learned") {
+                self.take_sides(s);
                 self.flow.s.step = Step::Centre;
                 self.flow.begin(self.engine.as_mut().unwrap());
             }
             if theme::secondary(ui, "Learn them again") {
+                self.take_sides(s);
                 self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
             }
             return;
         }
         instruction(ui, "Find out what each screw does");
-        lead(ui, "First the app looks at the star on both sides of focus. Then you turn A, B and C once each, 1/16 turn, and it sees which way the shadow goes. No need to turn them back.");
+        lead(ui, "You turn A, B and C once each, 1/16 turn, and it sees which way the shadow goes. No need to turn them back.");
         ui.add_space(8.0);
+        self.sides(ui, s);
         if self.go(ui, "Start") {
+            self.take_sides(s);
             self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
             return;
         }
         self.secondary_first(ui);
+    }
+
+    /// One side of focus or both: only a question if there is a focuser.
+    fn sides(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        if !self.has(Kind::Focuser) {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Measure on").size(15.0));
+            ui.selectable_value(&mut s.star_both_sides, false, RichText::new("One side of focus").size(15.0));
+            ui.selectable_value(&mut s.star_both_sides, true, RichText::new("Both sides").size(15.0));
+        });
+        let t = if s.star_both_sides {
+            "Once now and once at the end, the app moves the focuser through focus to the same size of ring on the far side, and back. That tells the telescope's own shadow offset from the mirrors' aim. It needs as much travel on the far side as on this one."
+        } else {
+            "The usual way: the star stays on the side of focus it is on now. The focuser only moves to keep the ring's size and for the corner stars."
+        };
+        ui.label(RichText::new(t).size(13.5).color(theme::muted()));
+        ui.add_space(8.0);
+    }
+    fn take_sides(&mut self, s: &Settings) {
+        if self.has(Kind::Focuser) {
+            self.flow.choose_sides(s.star_both_sides);
+        }
     }
 
     /// The usual order is the primary first. When the secondary is far out,
@@ -849,6 +928,11 @@ impl StarUi {
         if self.trouble(ui) {
             if self.flow.can_retry() && theme::primary(ui, "Try again") {
                 self.flow.retry(self.engine.as_mut().unwrap());
+                return;
+            }
+            if self.flow.can_skip() && theme::secondary(ui, "Go on with this side of focus only") {
+                self.flow.skip_other();
+                return;
             }
             if self.has(Kind::Mount) {
                 self.arrows(ui);
@@ -983,6 +1067,9 @@ impl StarUi {
             self.flow.retry(self.engine.as_mut().unwrap());
             return Out::Stay;
         }
+        if self.flow.can_skip() && theme::secondary(ui, "Go on with this side of focus only") {
+            self.flow.skip_other();
+        }
         if self.flow.now.is_none() {
             lead(ui, "The secondary's turns change the centre star a little, so look at it once more.");
             ui.add_space(8.0);
@@ -1008,6 +1095,10 @@ impl StarUi {
             });
         }
         ui.label(RichText::new("The limits are working values and may change as more telescopes are measured.").size(13.0).color(theme::muted()));
+        if self.flow.s.one_side {
+            ui.add_space(6.0);
+            theme::note(ui, theme::accent(), "Only one side of focus was measured, so a small offset of the telescope's own may still be in the centre reading.");
+        }
         if let Some(v) = self.flow.s.other_side {
             ui.add_space(6.0);
             let ok = mag(v) <= 1.5 * flow::CENTRE_TOL;
@@ -1032,7 +1123,7 @@ impl StarUi {
                 self.flow.goto(Step::Corners, None);
                 return Out::Stay;
             }
-        } else if self.has(Kind::Focuser) && self.flow.s.other_side.is_none() {
+        } else if self.has(Kind::Focuser) && self.flow.s.other_side.is_none() && !self.flow.s.one_side {
             if self.go(ui, "Check the other side of focus") {
                 self.flow.check_other_side(self.engine.as_mut().unwrap());
                 return Out::Stay;
@@ -1067,6 +1158,7 @@ impl StarUi {
             rows: self.flow.results().into_iter().zip(start).map(|((n, v, t), st)| (n.to_string(), st, v, t)).collect(),
             own: f.own.map(mag),
             other_side: f.other_side.map(mag),
+            one_side: f.one_side,
             corner_stars: f.corner_stars,
             log: f.log.clone(),
             passes: f.passes.clone(),
