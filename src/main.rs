@@ -85,7 +85,7 @@ fn main() -> eframe::Result {
     }
     if let Some(i) = args.iter().position(|a| a == "--selftest-star") {
         let seed = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(11);
-        let r = star_flow::selftest(seed, args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(0.0), args.iter().any(|a| a == "--secondary-first"), !args.iter().any(|a| a == "--one-side"), &mut |s| println!("{s}"));
+        let r = star_flow::selftest(seed, args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(0.0), args.iter().any(|a| a == "--secondary-first"), !args.iter().any(|a| a == "--one-side"), args.iter().any(|a| a == "--fine"), &mut |s| println!("{s}"));
         println!("{}", match &r { Ok(()) => "PASS".into(), Err(e) => format!("FAIL: {e}") });
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }

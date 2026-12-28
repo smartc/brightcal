@@ -10,7 +10,7 @@ use crate::rig::{Kind, MountState, State, SIM};
 use crate::settings::Settings;
 use crate::star::{self, mag};
 use crate::star_engine::{Choice, Engine, Job, Learned, Picture, RING_OK};
-use crate::star_flow::{self as flow, Flow, Session, Stage, Step};
+use crate::star_flow::{self as flow, FineEnd, Flow, Session, Stage, Step};
 use crate::star_sim::{Shared, World};
 use crate::theme;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Stroke};
@@ -98,7 +98,7 @@ impl StarUi {
 
     /// Name of what is on screen, for screenshot runs.
     pub fn label(&self) -> String {
-        let st = format!("Star{:?}", self.flow.s.step);
+        let st = format!("Star{:?}{}", self.flow.s.step, if self.flow.fine().is_some() { "Fine" } else if self.flow.no_look { "Skipped" } else { "" });
         match (&self.flow.ask, self.flow.busy(), self.flow.passed()) {
             (Some(_), ..) => format!("{st}Turn"),
             (_, true, _) => format!("{st}Busy"),
@@ -150,7 +150,8 @@ impl StarUi {
     fn go(&mut self, ui: &mut egui::Ui, text: &str) -> bool {
         let hit = theme::primary(ui, text);
         if let Some(t) = self.auto {
-            if !self.hold && t.elapsed() > Duration::from_millis(1200) && self.entered_at.elapsed() > Duration::from_millis(600) {
+            let skips = self.flow.s.step == Step::Check && !self.flow.no_look && std::env::var("BRIGHTCAL_STAR_SKIP").is_ok();
+            if !self.hold && !skips && t.elapsed() > Duration::from_millis(1200) && self.entered_at.elapsed() > Duration::from_millis(600) {
                 self.auto = Some(Instant::now());
                 return true;
             }
@@ -419,6 +420,23 @@ impl StarUi {
             Step::Lock => self.lock(ui),
             Step::Corners => self.adjust(ui, s),
             Step::Check => out = self.check(ui, s),
+        }
+        // leaving a step early still leads to the report
+        let open = match step {
+            Step::Learn => true,
+            Step::Centre | Step::Corners => self.flow.ask.is_some() || !self.flow.passed(),
+            Step::Check => self.flow.now.is_none() && !self.flow.no_look,
+            _ => false,
+        };
+        if open && step == self.flow.s.step && !self.flow.busy() {
+            ui.add_space(4.0);
+            // test hook: the autopilot skips what it can
+            let press = self.auto.is_some() && !self.hold && self.entered_at.elapsed() > Duration::from_millis(600) && (step == Step::Check || self.flow.ask.is_some()) && step != Step::Learn && std::env::var("BRIGHTCAL_STAR_SKIP").is_ok();
+            if theme::secondary(ui, "Skip this step") || press {
+                let m = self.flow.recipe.centre;
+                let touched = self.locks_loose || self.flow.s.log.iter().any(|t| t.mirror == m);
+                self.flow.skip(touched);
+            }
         }
         if step != Step::Equipment {
             self.exposure_row(ui, s);
@@ -951,6 +969,10 @@ impl StarUi {
                 let to = mag((r.v.0 + x.0, r.v.1 + x.1));
                 ui.label(RichText::new(format!("Should bring it from {:.1} % to about {to:.1} %.", mag(r.v))).color(theme::muted()));
             }
+            let fine = self.flow.fine().is_some();
+            if fine {
+                ui.label(RichText::new(format!("Fine-tuning: aiming for {:.0} %. The limit is still {tol:.0} %.", self.flow.goal(m))).color(theme::muted()));
+            }
             let sim = self.sim(s);
             let hit = self.go(ui, if sim { "Turn it for me (simulator)" } else { "Done, I turned it" });
             if !sim {
@@ -962,6 +984,8 @@ impl StarUi {
                     self.world.lock().unwrap().turn(m, a.screw, self.flow.layout.mirror(m).screws.len(), a.turns);
                 }
                 self.flow.confirm(self.engine.as_mut().unwrap());
+            } else if fine && theme::secondary(ui, "Stop fine-tuning") {
+                self.flow.stop_fine();
             }
             return;
         }
@@ -981,10 +1005,18 @@ impl StarUi {
         } else {
             theme::note(ui, theme::warn(), "Not inside the target yet.");
         }
+        let fine = self.flow.fine();
+        if let Some(Some(end)) = fine {
+            ui.label(RichText::new(match end {
+                FineEnd::Goal => "Fine-tuned as far as is worth it.",
+                FineEnd::Noise => "What is left is too small to tell from the scatter of the readings. Fine-tuning stops here.",
+                FineEnd::Stuck => "The last turns gained nothing, so fine-tuning stops here.",
+            }).color(theme::muted()));
+        }
         ui.add_space(8.0);
         let next = if !corners {
             (Step::Lock, "Next: lock the primary")
-        } else if self.flow.knows(self.flow.recipe.centre, angle) {
+        } else if self.flow.s.skipped[0] || self.flow.knows(self.flow.recipe.centre, angle) {
             (Step::Check, "Next: final check")
         } else {
             (Step::Learn, "Next: the primary and the centre star")
@@ -992,6 +1024,22 @@ impl StarUi {
         if self.go(ui, next.1) {
             self.flow.goto(next.0, None);
             return;
+        }
+        let more = self.flow.passed() && self.flow.knows(m, angle) && now.is_some_and(|r| mag(r.v) > self.flow.goal(m)) && fine != Some(Some(FineEnd::Noise));
+        if more {
+            // test hook: the autopilot fine-tunes too
+            let press = !corners && fine.is_none() && self.auto.is_some() && !self.hold && std::env::var("BRIGHTCAL_STAR_FINE").is_ok();
+            if theme::secondary(ui, "Fine-tune") || press {
+                self.flow.fine_tune();
+            }
+            let t = if corners {
+                "Optional: small turns to get the corners closer still. They move the centre star a little."
+            } else if self.flow.s.one_side {
+                "Optional: small turns to get closer still. Best after the corners are done. With one side of focus, the last percent or so may be the telescope's own offset, not the mirror's aim."
+            } else {
+                "Optional: small turns to get closer still. Best after the corners are done, because they move this star a little."
+            };
+            ui.label(RichText::new(t).size(13.5).color(theme::muted()));
         }
         ui.horizontal(|ui| {
             if theme::link(ui, "Measure again") {
@@ -1013,6 +1061,7 @@ impl StarUi {
                 self.flow.retry(self.engine.as_mut().unwrap());
             }
             if theme::secondary(ui, "Go on without measuring") {
+                self.flow.outdate(m);
                 self.flow.goto(Step::Corners, None);
             }
             return;
@@ -1033,11 +1082,13 @@ impl StarUi {
                 let ok = mag(r.v) <= tol;
                 if ok {
                     theme::note(ui, theme::good(), "Locked, and still centred.");
+                } else if self.flow.s.skipped[0] {
+                    theme::note(ui, theme::warn(), "Locked. The shadow is outside the target, as the centre star was skipped.");
                 } else {
                     theme::note(ui, theme::warn(), "Tightening the locks moved the mirror. Loosen them, adjust again, and tighten more evenly.");
                 }
                 ui.add_space(8.0);
-                if ok {
+                if ok || self.flow.s.skipped[0] {
                     if self.go(ui, "Next: corner stars") {
                         self.flow.goto(Step::Corners, None);
                     }
@@ -1047,6 +1098,12 @@ impl StarUi {
                     }
                     if theme::secondary(ui, "Go on anyway") {
                         self.flow.goto(Step::Corners, None);
+                    }
+                }
+                if self.flow.s.corners.is_some() || self.flow.s.skipped[1] {
+                    // a second pass: the corners were done before
+                    if theme::secondary(ui, "Skip the corners, go to the final check") {
+                        self.flow.goto(Step::Check, None);
                     }
                 }
             }
@@ -1074,7 +1131,7 @@ impl StarUi {
         if self.flow.can_skip() && theme::secondary(ui, "Go on with this side of focus only") {
             self.flow.skip_other();
         }
-        if self.flow.now.is_none() {
+        if self.flow.now.is_none() && !self.flow.no_look {
             lead(ui, "The secondary's turns change the centre star a little, so look at it once more.");
             ui.add_space(8.0);
             if self.go(ui, "Measure the centre star") {
@@ -1082,7 +1139,8 @@ impl StarUi {
             }
             return Out::Stay;
         }
-        for (what, v, tol) in self.flow.results() {
+        for (i, (what, v, tol)) in self.flow.results().into_iter().enumerate() {
+            let old = self.flow.s.old[i];
             ui.horizontal(|ui| {
                 tag(ui, 130.0, RichText::new(what).size(17.0));
                 match v {
@@ -1090,10 +1148,14 @@ impl StarUi {
                         let ok = v <= tol;
                         ui.label(RichText::new(format!("{v:.1} %")).size(20.0).strong());
                         ui.label(RichText::new(format!("limit {tol:.0} %")).color(theme::muted()));
-                        theme::pill(ui, if ok { theme::good() } else { theme::bad() }, if ok { "PASS" } else { "FAIL" });
+                        if old {
+                            theme::pill(ui, theme::warn(), "OUTDATED");
+                        } else {
+                            theme::pill(ui, if ok { theme::good() } else { theme::bad() }, if ok { "PASS" } else { "FAIL" });
+                        }
                     }
                     None => {
-                        ui.label(RichText::new("not measured").color(theme::muted()));
+                        ui.label(RichText::new(if self.flow.s.skipped[i] { "skipped" } else { "not measured" }).color(theme::muted()));
                     }
                 }
             });
@@ -1113,10 +1175,17 @@ impl StarUi {
             );
         }
         ui.add_space(10.0);
-        let centre_ok = self.flow.s.centre.map(|r| mag(r.v) <= flow::CENTRE_TOL).unwrap_or(false);
-        let corners_ok = self.flow.s.corners.map(|r| mag(r.v) <= flow::CORNER_TOL).unwrap_or(false);
+        let (centre_ok, corners_ok) = (self.flow.good(0), self.flow.good(1));
         let mut out = Out::Stay;
-        if !centre_ok {
+        // whoever skipped something wants the report, not another round
+        let skipped = self.flow.no_look || self.flow.s.skipped.contains(&true);
+        let mut offered = false;
+        if skipped {
+            offered = true;
+            if self.go(ui, "Create report") {
+                out = self.report(s);
+            }
+        } else if !centre_ok {
             ui.label(RichText::new("Loosen the three locks first, then:").color(theme::muted()));
             if self.go(ui, "Back to the centre star") {
                 self.back_to_centre();
@@ -1132,8 +1201,22 @@ impl StarUi {
                 self.flow.check_other_side(self.engine.as_mut().unwrap());
                 return Out::Stay;
             }
-        } else if self.go(ui, "Create report") {
+        } else {
+            offered = true;
+            if self.go(ui, "Create report") {
+                out = self.report(s);
+            }
+        }
+        if !offered && theme::secondary(ui, "Create report") {
             out = self.report(s);
+        }
+        if skipped && !centre_ok && theme::secondary(ui, "Back to the centre star") {
+            self.back_to_centre();
+            return Out::Stay;
+        }
+        if skipped && !corners_ok && theme::secondary(ui, "Back to the corner stars") {
+            self.flow.goto(Step::Corners, None);
+            return Out::Stay;
         }
         ui.add_space(4.0);
         if self.has(Kind::Focuser) && theme::secondary(ui, "Go back to focus") {
@@ -1141,9 +1224,6 @@ impl StarUi {
         }
         if theme::secondary(ui, "Measure again") {
             self.flow.check_centre(self.engine.as_mut().unwrap());
-        }
-        if !(centre_ok && corners_ok) && theme::link(ui, "Create report") {
-            out = self.report(s);
         }
         out
     }
@@ -1164,6 +1244,8 @@ impl StarUi {
             other_side: f.other_side.map(mag),
             one_side: f.one_side,
             corner_stars: f.corner_stars,
+            old: f.old,
+            skipped: f.skipped,
             log: f.log.clone(),
             passes: f.passes.clone(),
             pictures: self.pictures.clone(),

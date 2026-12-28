@@ -420,6 +420,9 @@ pub struct StarReport {
     /// The other side of focus could not be looked at.
     pub one_side: bool,
     pub corner_stars: usize,
+    /// Per row: a screw was turned after the reading; the step was skipped.
+    pub old: [bool; 2],
+    pub skipped: [bool; 2],
     pub log: Vec<TurnEntry>,
     pub passes: Vec<crate::guided::Pass>,
     /// Centre star before and after, corners before and after.
@@ -444,19 +447,27 @@ pub fn star_layout(d: &StarReport) -> (Vec<Page>, Vec<Img>) {
         pen.text(cols[i], pen.y, 9.0, true, MUTED, h);
     }
     pen.y += 6.0;
-    for (name, start, fin, tol) in &d.rows {
+    for (i, (name, start, fin, tol)) in d.rows.iter().enumerate() {
         let f = |v: &Option<f32>| v.map(|v| format!("{v:.1} %")).unwrap_or_else(|| "-".into());
         pen.text(cols[0], pen.y, 10.0, false, INK, name);
         pen.text(cols[1], pen.y, 10.0, false, INK, &f(start));
         pen.text(cols[2], pen.y, 10.0, true, INK, &f(fin));
         pen.text(cols[3], pen.y, 10.0, false, MUTED, &format!("{tol:.1} %"));
         let (t, c) = match fin {
+            Some(_) if d.old[i] => ("not re-measured", MUTED),
             Some(v) if v <= tol => ("PASS", GOOD),
             Some(_) => ("FAIL", BAD),
             None => ("not measured", MUTED),
         };
         pen.text(cols[4], pen.y, 10.0, true, c, t);
         pen.y += 6.0;
+    }
+    if (0..2).any(|i| d.old[i] && d.rows[i].2.is_some()) {
+        pen.kv("Not re-measured", "a screw was turned or tightened after this reading, so it may no longer hold");
+    }
+    let left: Vec<&str> = (0..2).filter(|i| d.skipped[*i]).map(|i| d.rows[i].0.as_str()).collect();
+    if !left.is_empty() {
+        pen.kv("Skipped by choice", &left.join(", "));
     }
     if let Some(v) = d.other_side {
         pen.kv("Other side of focus", &format!("{v:.1} %"));
@@ -704,6 +715,35 @@ pub fn paint_page(p: &egui::Painter, rect: egui::Rect, page: &Page, tex: &[egui:
 mod tests {
     use super::*;
     use crate::layouts::Mirror;
+
+    #[test]
+    fn a_star_report_is_honest_about_skipped_steps() {
+        let mut d = StarReport {
+            when: "2026-12-27 18:00 UTC".into(),
+            scope: ScopeInfo::newtonian(1600.0, 203.0, true),
+            layout: "3 + 3".into(),
+            camera: "Simulator".into(),
+            star: "Capella".into(),
+            filter: "R".into(),
+            rows: vec![("Centre star".into(), Some(9.0), Some(2.0), 3.0), ("Corners".into(), None, None, 5.0)],
+            own: None,
+            other_side: None,
+            one_side: true,
+            corner_stars: 0,
+            old: [true, false],
+            skipped: [false, true],
+            log: Vec::new(),
+            passes: Vec::new(),
+            pictures: Default::default(),
+        };
+        let words = |d: &StarReport| -> Vec<String> { star_layout(d).0.iter().flat_map(|p| p.ops.iter()).filter_map(|o| if let Op::Text { text, .. } = o { Some(text.clone()) } else { None }).collect() };
+        let w = words(&d);
+        assert!(!w.contains(&"PASS".to_string()) && w.contains(&"not re-measured".to_string()));
+        assert!(w.contains(&"not measured".to_string()) && w.contains(&"Skipped by choice".to_string()));
+        (d.old, d.skipped) = ([false; 2], [false; 2]);
+        let w = words(&d);
+        assert!(w.contains(&"PASS".to_string()) && !w.contains(&"Skipped by choice".to_string()));
+    }
 
     fn sample(n_log: usize) -> ReportData {
         let img = Img { w: 40, h: 30, rgb: (0..40 * 30 * 3).map(|i| (i % 251) as u8).collect() };

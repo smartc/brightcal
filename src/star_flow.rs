@@ -57,6 +57,12 @@ pub const CENTRE_TOL: f32 = 3.0;
 pub const CORNER_TOL: f32 = 5.0;
 /// The most one step turns a screw: more could push the star out of the frame.
 const MAX_TURN: f32 = 0.125;
+/// Fine-tuning aims for this (percent), with turns of 1/16 at most.
+const CENTRE_GOAL: f32 = 1.0;
+const CORNER_GOAL: f32 = 2.0;
+const FINE_TURN: f32 = 1.0 / 16.0;
+/// Fine-tuning gives up after this many turns in a row that gained nothing.
+const FINE_TRIES: u8 = 3;
 const TEST_TURN: f32 = 1.0 / 16.0;
 const TEST_MAX: f32 = 0.25;
 
@@ -82,6 +88,10 @@ pub struct Session {
     pub centre: Option<Reading>,
     pub corners: Option<Reading>,
     pub corner_stars: usize,
+    /// Centre star, corners: a screw was turned after the last reading.
+    pub old: [bool; 2],
+    /// Centre star, corners: the person left the step before it was done.
+    pub skipped: [bool; 2],
     /// Reading on the other side of focus at the final check.
     pub other_side: Option<V2>,
     /// Only one side of focus is looked at, by choice or for lack of travel:
@@ -149,6 +159,26 @@ pub enum Stage {
     NoRing(Option<f32>),
 }
 
+/// Why fine-tuning has nothing more to ask.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FineEnd {
+    /// The goal is reached.
+    Goal,
+    /// What is left is too small to tell from the scatter of the readings.
+    Noise,
+    /// The last turns gained nothing.
+    Stuck,
+}
+
+/// Going on inside the limit because the person wants it better still.
+#[derive(Clone, Copy, Debug)]
+struct Fine {
+    /// Best reading so far, and turns since then.
+    best: f32,
+    idle: u8,
+    end: Option<FineEnd>,
+}
+
 pub struct Flow {
     pub s: Session,
     pub recipe: Recipe,
@@ -158,6 +188,7 @@ pub struct Flow {
     last: Option<Wait>,
     lesson: Option<Lesson>,
     pub ask: Option<Ask>,
+    fine: Option<Fine>,
     /// The latest settled reading of the mirror being worked on.
     pub now: Option<(Mirror, Reading)>,
     pub error: Option<String>,
@@ -166,6 +197,8 @@ pub struct Flow {
     turned: Option<(Ask, Option<V2>)>,
     pub ready: bool,
     pub stage: Stage,
+    /// The last look at the centre star was skipped.
+    pub no_look: bool,
     /// The queued jobs find and centre the star.
     finding: bool,
     /// Radius (px) of the ring the test goes on with.
@@ -185,12 +218,14 @@ impl Flow {
             last: None,
             lesson: None,
             ask: None,
+            fine: None,
             now: None,
             error: None,
             warn: None,
             turned: None,
             ready: false,
             stage: Stage::Star,
+            no_look: false,
             finding: false,
             ring: None,
             dirty: false,
@@ -203,6 +238,26 @@ impl Flow {
     }
     pub fn tol(&self, m: Mirror) -> f32 {
         if m == self.recipe.centre { CENTRE_TOL } else { CORNER_TOL }
+    }
+    /// What fine-tuning aims for.
+    pub fn goal(&self, m: Mirror) -> f32 {
+        if m == self.recipe.centre { CENTRE_GOAL } else { CORNER_GOAL }
+    }
+    /// Fine-tuning is on; Some(why) once it has nothing more to ask.
+    pub fn fine(&self) -> Option<Option<FineEnd>> {
+        self.fine.map(|f| f.end)
+    }
+    /// Ask for more turns although the reading is inside the limit.
+    pub fn fine_tune(&mut self) {
+        if let (true, Some((_, r))) = (self.passed(), self.now) {
+            self.fine = Some(Fine { best: mag(r.v), idle: 0, end: None });
+            self.warn = None;
+            self.plan();
+        }
+    }
+    pub fn stop_fine(&mut self) {
+        self.fine = None;
+        self.plan();
     }
     /// The mirror this step works on.
     pub fn mirror(&self) -> Option<Mirror> {
@@ -302,6 +357,7 @@ impl Flow {
     pub fn goto(&mut self, step: Step, e: Option<&mut Engine>) {
         self.s.step = step;
         self.ask = None;
+        self.fine = None;
         self.lesson = None;
         self.turned = None;
         self.error = None;
@@ -310,6 +366,7 @@ impl Flow {
         self.last = None;
         self.ready = false;
         self.stage = Stage::Star;
+        self.no_look = false;
         self.finding = false;
         if step == Step::Find {
             self.ring = None;
@@ -349,6 +406,7 @@ impl Flow {
         *self.s.knobs.get_mut(m) = vec![None; self.layout.mirror(m).screws.len()];
         self.lesson = Some(Lesson { screw: 0, turned: 0.0, from: Reading::default() });
         self.ask = None;
+        self.fine = None;
         self.ready = true;
         self.dirty = true;
         self.start_reading(e, m);
@@ -362,6 +420,7 @@ impl Flow {
     }
 
     fn start_reading(&mut self, e: &mut Engine, m: Mirror) {
+        self.s.skipped[(m != self.recipe.centre) as usize] = false;
         // once per star test, see how much of the shadow's offset is the
         // telescope's own (needs a focuser to go through focus)
         if m == self.recipe.centre && self.s.own.is_none() && !self.s.one_side && e.device(crate::rig::Kind::Focuser).is_some() {
@@ -378,9 +437,63 @@ impl Flow {
         let Some(a) = self.ask.take() else { return };
         let before = self.now.map(|n| n.1.v);
         let m = a.mirror;
+        self.outdate(m);
         self.warn = None;
         self.turned = Some((a, before));
         self.read(e, m);
+    }
+
+    /// A screw of this mirror was turned: which readings no longer hold.
+    pub fn outdate(&mut self, m: Mirror) {
+        // the secondary moves the centre star too
+        self.s.old[0] = true;
+        self.s.old[1] |= m == self.recipe.corners;
+    }
+
+    /// Leave this step as it is and go on towards the report. `touched`: the
+    /// centre mirror's locks or screws were touched, so they need tightening.
+    pub fn skip(&mut self, touched: bool) {
+        // a turn that was made but not measured still belongs in the log
+        if let Some((a, before)) = self.turned.take() {
+            let purpose = if self.lesson.is_some() { "learning" } else { "star test" };
+            self.s.log.push(TurnEntry {
+                when: (self.stamp)(),
+                mirror: a.mirror,
+                screw: a.label,
+                turns: a.turns,
+                purpose: purpose.into(),
+                before,
+                after: None,
+                expected: a.expected.map(mag),
+                pass: if self.lesson.is_some() { 0 } else { self.s.passes.len() },
+            });
+        }
+        let corners_done = self.s.corners.is_some() || self.s.skipped[1];
+        let next = match self.s.step {
+            Step::Learn | Step::Centre => {
+                self.s.skipped[0] = true;
+                if touched {
+                    Step::Lock
+                } else if corners_done {
+                    Step::Check
+                } else {
+                    Step::Corners
+                }
+            }
+            Step::Corners => {
+                self.s.skipped[1] = true;
+                // the corners can come first: then the centre star is next
+                if self.s.centre.is_some() || self.s.skipped[0] { Step::Check } else { Step::Learn }
+            }
+            Step::Check => {
+                self.no_look = true;
+                self.error = None;
+                self.dirty = true;
+                return;
+            }
+            _ => return,
+        };
+        self.goto(next, None);
     }
 
     /// Look again without a turn.
@@ -442,6 +555,7 @@ impl Flow {
                 let own = self.s.own.unwrap_or_default();
                 r.v = (r.v.0 - own.0, r.v.1 - own.1);
                 self.s.centre = Some(r);
+                self.s.old[0] = false;
                 self.s.start_centre.get_or_insert(r.v);
                 self.reading(m, r);
             }
@@ -450,6 +564,7 @@ impl Flow {
                 let r = Reading { v: f.tilt, err: f.rms, stretch: (0.0, 0.0) };
                 self.s.corner_stars = f.stars;
                 self.s.corners = Some(r);
+                self.s.old[1] = false;
                 self.s.start_corners.get_or_insert(r.v);
                 self.reading(m, r);
             }
@@ -560,6 +675,13 @@ impl Flow {
                 k.px_per_turn = g::refine(k.px_per_turn, a.turns, seen);
             }
         }
+        if let (Some(f), true) = (self.fine.as_mut(), turned.is_some()) {
+            if mag(r.v) < f.best - r.err.max(0.1) {
+                (f.best, f.idle) = (mag(r.v), 0);
+            } else {
+                f.idle += 1;
+            }
+        }
         let n = g::begin_pass(&mut self.s.passes, &self.s.log, m, r.v);
         self.s.passes[n - 1].end = r.v;
         self.plan();
@@ -569,11 +691,35 @@ impl Flow {
     pub fn plan(&mut self) {
         self.ask = None;
         let Some((m, r)) = self.now else { return };
-        if mag(r.v) <= self.tol(m) || self.unsure() {
+        if self.unsure() {
+            return;
+        }
+        let (now, tol, goal) = (mag(r.v), self.tol(m), self.goal(m));
+        if let Some(f) = &mut self.fine {
+            f.end = if now <= goal {
+                Some(FineEnd::Goal)
+            } else if now < 2.5 * r.err {
+                Some(FineEnd::Noise)
+            } else if f.idle >= FINE_TRIES {
+                Some(FineEnd::Stuck)
+            } else {
+                None
+            };
+            if f.end.is_some() && now > tol {
+                // it got worse: back to the normal turns
+                self.fine = None;
+            }
+        }
+        let (aim, max_turn) = match self.fine {
+            Some(Fine { end: Some(_), .. }) => return,
+            Some(_) => (goal, FINE_TURN),
+            None => (tol, MAX_TURN),
+        };
+        if now <= aim {
             return;
         }
         let map = self.s.knobs.vectors(m);
-        let p = g::next_move(&map, r.v, MAX_TURN, self.tol(m), true);
+        let p = g::next_move(&map, r.v, max_turn, aim, true);
         if let Some(mv) = p.moves.first() {
             self.ask = Some(Ask {
                 mirror: m,
@@ -608,7 +754,11 @@ impl Flow {
         let t = self.s.log.iter().rev().find(|t| t.turns != 0.0)?.clone();
         self.s.log.push(TurnEntry { when: (self.stamp)(), turns: -t.turns, purpose: "undo".into(), before: None, after: None, expected: None, ..t.clone() });
         self.turned = None;
+        self.outdate(t.mirror);
         if self.lesson.is_none() {
+            // the mirror moved: the last reading must not be averaged in
+            self.now = None;
+            self.ask = None;
             self.again(e);
         }
         Some(t)
@@ -622,7 +772,12 @@ impl Flow {
         ]
     }
     pub fn all_good(&self) -> bool {
-        self.results().iter().all(|(_, v, t)| v.map(|v| v <= *t).unwrap_or(false))
+        self.good(0) && self.good(1)
+    }
+    /// Centre star (0) or corners (1): inside the limit, and still true.
+    pub fn good(&self, i: usize) -> bool {
+        let (_, v, t) = self.results()[i];
+        !self.s.old[i] && v.is_some_and(|v| v <= t)
     }
 }
 
@@ -650,7 +805,7 @@ pub fn prepare_jobs(e: &Engine, filter: Option<usize>) -> Vec<Job> {
 
 /// `--selftest-star [seed]` and the tests: the whole star test on the
 /// simulated sky, doing every turn that is asked for. Returns what happened.
-pub fn selftest(seed: u64, air: f32, secondary_first: bool, both: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn selftest(seed: u64, air: f32, secondary_first: bool, both: bool, fine: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
     use crate::rig::{Kind, SIM};
     use crate::star_sim::World;
     use std::sync::{Arc, Mutex};
@@ -699,8 +854,8 @@ pub fn selftest(seed: u64, air: f32, secondary_first: bool, both: bool, say: &mu
             say(format!("{:?}: {}", f.s.step, g::turn_text(a.mirror, &a.label, a.turns)));
             world.lock().unwrap().turn(a.mirror, a.screw, lay.mirror(a.mirror).screws.len(), a.turns * k);
             turns += 1;
-            if turns > 60 {
-                return Err("did not get there in 60 turns".into());
+            if turns > 100 {
+                return Err("did not get there in 100 turns".into());
             }
             f.confirm(e);
         }
@@ -750,6 +905,27 @@ pub fn selftest(seed: u64, air: f32, secondary_first: bool, both: bool, say: &mu
             break;
         }
     }
+    if fine {
+        for step in [Step::Corners, Step::Centre] {
+            f.goto(step, Some(&mut e));
+            settle(&mut f, &mut e, say)?;
+            let (m, a) = f.now.ok_or("no reading")?;
+            let true_before = world.lock().unwrap().coma_pct();
+            f.fine_tune();
+            if f.ask.as_ref().is_some_and(|a| a.turns.abs() > FINE_TURN + 1e-3) {
+                return Err("fine-tuning asked for a big turn".into());
+            }
+            settle(&mut f, &mut e, say)?;
+            let b = f.now.ok_or("no reading")?.1;
+            say(format!("fine-tuned {}: {:.1} to {:.1} %, {:?}; true coma {true_before:.1} to {:.1} %", m.name(), mag(a.v), mag(b.v), f.fine(), world.lock().unwrap().coma_pct()));
+            if !f.passed() || mag(b.v) > mag(a.v).max(f.goal(m)) + 3.0 * (a.err + b.err) {
+                return Err("fine-tuning made it worse".into());
+            }
+        }
+        f.goto(Step::Check, None);
+        f.check_centre(&mut e);
+        settle(&mut f, &mut e, say)?;
+    }
     if both {
         f.check_other_side(&mut e);
         settle(&mut f, &mut e, say)?;
@@ -769,10 +945,12 @@ pub fn selftest(seed: u64, air: f32, secondary_first: bool, both: bool, say: &mu
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_whole_star_test_ends_collimated() {
         let mut log = Vec::new();
-        let r = super::selftest(11, 0.0, false, true, &mut |s| log.push(s));
+        let r = super::selftest(11, 0.0, false, true, false, &mut |s| log.push(s));
         assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
     }
 
@@ -780,7 +958,6 @@ mod tests {
     /// the focuser had no room on the other side of focus.
     #[test]
     fn a_ring_without_room_on_the_other_side_goes_on() {
-        use super::*;
         use crate::rig::{Kind, SIM};
         use crate::star_sim::World;
         use std::sync::{Arc, Mutex};
@@ -836,14 +1013,109 @@ mod tests {
     #[test]
     fn the_secondary_can_go_first() {
         let mut log = Vec::new();
-        let r = super::selftest(5, 1.0, true, true, &mut |s| log.push(s));
+        let r = super::selftest(5, 1.0, true, true, false, &mut |s| log.push(s));
         assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
     }
 
     #[test]
     fn one_side_of_focus_is_enough_to_collimate() {
         let mut log = Vec::new();
-        let r = super::selftest(11, 0.0, false, false, &mut |s| log.push(s));
+        let r = super::selftest(11, 0.0, false, false, false, &mut |s| log.push(s));
+        assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
+    }
+
+    fn at(v: V2, err: f32) -> Flow {
+        let mut f = Flow::new(Session::default(), crate::layouts::builtin().remove(0), || "20261227_000000Z".into());
+        f.goto(Step::Centre, None);
+        f.s.knobs.primary = [(30.0, 0.0), (-15.0, 26.0), (-15.0, -26.0)].iter().zip(["A", "B", "C"]).map(|(d, l)| Some(g::knob_response(l, (0.0, 0.0), *d, 1.0))).collect();
+        f.now = Some((Mirror::Primary, Reading { v, err, stretch: (0.0, 0.0) }));
+        f.plan();
+        f
+    }
+
+    #[test]
+    fn fine_tuning_goes_on_inside_the_limit_and_knows_when_to_stop() {
+        let mut f = at((2.8, 0.4), 0.1);
+        assert!(f.passed() && f.ask.is_none() && f.fine().is_none());
+        f.fine_tune();
+        assert!(f.ask.as_ref().unwrap().turns.abs() <= FINE_TURN + 1e-4);
+        // good enough: straight back to a plain pass
+        f.stop_fine();
+        assert!(f.passed() && f.ask.is_none());
+        // the goal, and too much scatter
+        for (v, err, end) in [((0.8, 0.0), 0.1, FineEnd::Goal), ((2.0, 0.0), 0.9, FineEnd::Noise)] {
+            let mut f = at(v, err);
+            f.fine_tune();
+            assert_eq!(f.fine(), Some(Some(end)));
+            assert!(f.ask.is_none() && f.passed());
+        }
+        // turns that gain nothing
+        let mut f = at((2.8, 0.4), 0.1);
+        f.fine_tune();
+        for _ in 0..FINE_TRIES {
+            let a = f.ask.take().expect("another try");
+            f.turned = Some((a, None));
+            f.reading(Mirror::Primary, Reading { v: (2.8, 0.4), err: 0.1, stretch: (0.0, 0.0) });
+        }
+        assert_eq!(f.fine(), Some(Some(FineEnd::Stuck)));
+        assert!(f.ask.is_none() && f.passed());
+        // outside the limit there is nothing to fine-tune, only normal turns
+        let mut f = at((6.0, 0.0), 0.1);
+        f.fine_tune();
+        assert!(f.fine().is_none() && f.ask.is_some());
+    }
+
+    #[test]
+    fn steps_can_be_skipped_all_the_way_to_the_report() {
+        let r = Reading { v: (2.0, 0.0), err: 0.1, stretch: (0.0, 0.0) };
+        // screws were turned: lock first, then on to the end
+        let mut f = at((6.0, 0.0), 0.1);
+        f.s.centre = Some(Reading { v: (6.0, 0.0), ..r });
+        f.skip(true);
+        assert_eq!((f.s.step, f.s.skipped), (Step::Lock, [true, false]));
+        f.goto(Step::Corners, None);
+        f.skip(false);
+        assert_eq!((f.s.step, f.s.skipped), (Step::Check, [true, true]));
+        assert!(!f.no_look);
+        f.skip(false);
+        assert!(f.no_look && f.s.step == Step::Check && !f.all_good());
+        // nothing touched: no lock step
+        let mut f = at((6.0, 0.0), 0.1);
+        f.goto(Step::Learn, None);
+        f.skip(false);
+        assert_eq!(f.s.step, Step::Corners);
+        // corners first: the centre star has not had its turn yet
+        let mut f = at((6.0, 0.0), 0.1);
+        f.goto(Step::Corners, None);
+        f.skip(false);
+        assert_eq!(f.s.step, Step::Learn);
+        f.skip(false);
+        assert_eq!(f.s.step, Step::Check);
+    }
+
+    #[test]
+    fn a_reading_from_before_a_turn_is_no_pass() {
+        let mut f = at((2.0, 0.0), 0.1);
+        let r = f.now.unwrap().1;
+        (f.s.centre, f.s.corners) = (Some(r), Some(r));
+        assert!(f.all_good());
+        // the primary leaves the corners alone, the secondary moves both
+        f.outdate(Mirror::Primary);
+        assert_eq!(f.s.old, [true, false]);
+        assert!(!f.good(0) && f.good(1) && !f.all_good());
+        f.outdate(Mirror::Secondary);
+        assert_eq!(f.s.old, [true, true]);
+        // a turn that was made but never measured is still logged
+        f.fine_tune();
+        f.turned = Some((f.ask.take().unwrap(), Some(r.v)));
+        f.skip(true);
+        assert!(f.s.log.len() == 1 && f.s.log[0].after.is_none());
+    }
+
+    #[test]
+    fn a_star_test_can_be_fine_tuned() {
+        let mut log = Vec::new();
+        let r = super::selftest(11, 0.0, false, true, true, &mut |s| log.push(s));
         assert!(r.is_ok(), "{r:?}\n{}", log.join("\n"));
     }
 }
