@@ -2,8 +2,8 @@
 //! with one main button, like the bench collimation. What to do next comes
 //! from `star_flow`, the pictures and numbers from `star_engine`.
 
-use crate::app::guided_ui::{bullseye_in, instruction, lead, more};
 use crate::guided as g;
+use crate::host::{self, HOST};
 use crate::layouts::{self, DiagramStyle, Layout, Mirror};
 use crate::report::{Img, Page, StarReport};
 use crate::rig::{Kind, MountState, State, SIM};
@@ -13,13 +13,14 @@ use crate::star_engine::{Choice, Engine, Job, Learned, Picture, RING_OK};
 use crate::star_flow::{self as flow, FineEnd, Flow, Session, Stage, Step};
 use crate::star_sim::{Shared, World};
 use crate::theme;
+use crate::widgets::{bullseye_in, instruction, lead, more};
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Stroke};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The built-in simulator, named so it can't be taken for ASCOM's own ones.
-const SIM_NAME: &str = "BrightCAL simulator";
+pub const SIM_NAME: &str = "BrightCAL simulator";
 
 const EDGE: Color32 = Color32::from_rgb(0xf5, 0xcf, 0x3c);
 const SHADOW: Color32 = Color32::from_rgb(0x2f, 0xd3, 0xee);
@@ -54,6 +55,10 @@ pub struct StarUi {
     /// A report of the results on screen was made.
     reported: bool,
     msg: Option<String>,
+    /// Good news to show, such as where a report went.
+    pub notice: Option<String>,
+    /// Inside NINA: use the simulator instead of NINA's equipment.
+    practise: bool,
     last_save: Instant,
     /// Screenshot runs press the main button by themselves.
     auto: Option<Instant>,
@@ -66,7 +71,7 @@ impl StarUi {
     pub fn new(s: &Settings, stamp: fn() -> String) -> StarUi {
         let old = Session::load().unwrap_or_default();
         // keep what was learned, start the test itself afresh
-        let ses = Session { knobs: old.knobs, maps_for: old.maps_for, learned: old.learned, learn_dirs: old.learn_dirs, focuser: old.focuser, started: stamp(), ..Default::default() };
+        let ses = Session { knobs: old.knobs, maps_for: old.maps_for, learned: old.learned, learn_dirs: old.learn_dirs, focuser: old.focuser, camera: old.camera, started: stamp(), ..Default::default() };
         let auto = std::env::var("BRIGHTCAL_STAR_AUTO").is_ok();
         let seed = std::env::var("BRIGHTCAL_SIM_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| if auto { 11 } else { clock() });
         let mut ui = StarUi {
@@ -88,6 +93,8 @@ impl StarUi {
             leaving: false,
             reported: false,
             msg: None,
+            notice: None,
+            practise: false,
             last_save: Instant::now(),
             auto: auto.then(Instant::now),
             hold: false,
@@ -97,7 +104,12 @@ impl StarUi {
         if let Some(a) = std::env::var("BRIGHTCAL_SIM_AIR").ok().and_then(|v| v.parse().ok()) {
             ui.world.lock().unwrap().air = a;
         }
-        ui.refresh();
+        if host::active() {
+            // the simulated telescope can also stand behind NINA's devices
+            ui.world = host::world();
+        } else {
+            ui.refresh();
+        }
         ui
     }
 
@@ -120,10 +132,19 @@ impl StarUi {
     }
 
     fn sim(&self, s: &Settings) -> bool {
+        if host::active() {
+            return self.flow.s.camera == SIM_NAME;
+        }
         s.star_devices.get(Kind::Camera.ascom()).map(|d| d.0 == SIM).unwrap_or(false)
     }
 
     fn choices(&self, s: &Settings) -> Vec<Choice> {
+        if host::active() {
+            return Kind::ALL
+                .iter()
+                .filter_map(|k| if self.practise { Some((*k, SIM.into(), SIM_NAME.into())) } else { host::name_of(*k).ok().map(|n| (*k, HOST.into(), n)) })
+                .collect();
+        }
         Kind::ALL
             .iter()
             .filter_map(|k| s.star_devices.get(k.ascom()).map(|(id, n)| (*k, id.clone(), n.clone())))
@@ -134,15 +155,24 @@ impl StarUi {
     fn connect(&mut self, s: &Settings, ctx: &egui::Context) {
         self.engine = None;
         let c2 = ctx.clone();
-        // focus belongs to one focuser: the simulator's is no use on a real one
-        let id = s.star_devices.get(Kind::Focuser.ascom()).map(|d| d.0.clone()).unwrap_or_default();
+        let choices = self.choices(s);
+        let pick = |k: Kind| choices.iter().find(|c| c.0 == k);
+        // what the simulator taught is no use on a real telescope, and the
+        // other way round
+        let camera = pick(Kind::Camera).map(|d| if d.1 == SIM { SIM_NAME.to_string() } else { d.2.clone() }).unwrap_or_default();
+        let old = std::mem::replace(&mut self.flow.s.camera, camera);
+        if !old.is_empty() && (old == SIM_NAME) != (self.flow.s.camera == SIM_NAME) {
+            let x = Session::default();
+            (self.flow.s.knobs, self.flow.s.maps_for, self.flow.s.learned, self.flow.s.learn_dirs) = (x.knobs, x.maps_for, x.learned, x.learn_dirs);
+        }
+        // focus belongs to one focuser
+        let id = pick(Kind::Focuser).map(|d| if d.1 == HOST { format!("{HOST}: {}", d.2) } else { d.1.clone() }).unwrap_or_default();
         if id != self.flow.s.focuser {
             self.flow.s.focuser = id;
             self.flow.s.learned.best_focus = None;
         }
         let learned: Learned = self.flow.s.learned;
-        let e = Engine::start(&self.choices(s), learned, s.guided_scope.focal_mm, self.world.clone(), self.auto.is_none(), move || c2.request_repaint());
-        self.flow.s.camera = s.star_devices.get(Kind::Camera.ascom()).map(|d| if d.0 == SIM { SIM_NAME.to_string() } else { d.1.clone() }).unwrap_or_default();
+        let e = Engine::start(&choices, learned, s.guided_scope.focal_mm, self.world.clone(), self.auto.is_none() || host::active(), move || c2.request_repaint());
         self.engine = Some(e);
         self.filter_set = false;
         self.msg = None;
@@ -364,7 +394,7 @@ impl StarUi {
 
     fn view(&mut self, ui: &mut egui::Ui, area: Rect) {
         let p = ui.painter_at(area);
-        p.rect_filled(area, 0.0, if theme::night() { Color32::BLACK } else { Color32::from_rgb(5, 7, 10) });
+        p.rect_filled(area, 0.0, theme::stage(self.picture.is_none()));
         let strip_h = 46.0;
         let view = Rect::from_min_max(area.min + vec2(0.0, 52.0), area.max - vec2(0.0, strip_h + 8.0));
         let font = FontId::proportional(14.0);
@@ -383,7 +413,7 @@ impl StarUi {
                 if let Some(d) = star.filter(|d| d.r > 6.0) {
                     let c = r.min + vec2((d.x + 0.5) * k, (d.y + 0.5) * k);
                     let hc = r.min + vec2((d.hx + 0.5) * k, (d.hy + 0.5) * k);
-                    let (edge, sh, ar) = if theme::night() { (theme::text(), theme::accent(), theme::highlight()) } else { (EDGE, SHADOW, ARROW) };
+                    let (edge, sh, ar) = if theme::red() { (theme::text(), theme::accent(), theme::highlight()) } else { (EDGE, SHADOW, ARROW) };
                     // the outlines as fitted, not idealised circles
                     let line = |c: egui::Pos2, f: &dyn Fn(f32) -> f32| -> Vec<egui::Pos2> {
                         (0..90).map(|i| i as f32 / 90.0 * std::f32::consts::TAU).map(|t| c + vec2(t.cos(), t.sin()) * f(t) * k).collect()
@@ -412,8 +442,8 @@ impl StarUi {
                     let r = Rect::from_min_size(o + vec2((i % 3) as f32 * (size.x + 6.0), (i / 3) as f32 * (size.y + 6.0)), size);
                     p.image(self.tex[i].id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), theme::image_tint());
                     let (txt, col) = match tile.stretch {
-                        Some(v) => (format!("stretch {v:.0} %"), theme::text()),
-                        None => ("no star here".to_string(), theme::muted()),
+                        Some(v) => (format!("stretch {v:.0} %"), theme::on_stage(theme::text())),
+                        None => ("no star here".to_string(), theme::on_stage(theme::muted())),
                     };
                     p.text(r.left_bottom() + vec2(8.0, -6.0), Align2::LEFT_BOTTOM, txt, font.clone(), col);
                 }
@@ -432,7 +462,7 @@ impl StarUi {
         if !text.is_empty() {
             let g1 = p.layout_no_wrap(text, FontId::proportional(17.0), theme::text());
             let r = Rect::from_center_size(pos2(area.center().x, area.min.y + 28.0), g1.size() + vec2(32.0, 14.0));
-            p.rect_filled(r, 18.0, theme::raised());
+            p.rect_filled(r, theme::round(18), theme::raised());
             p.galley(r.min + vec2(16.0, 7.0), g1, theme::text());
         }
         self.strip(&p, Rect::from_min_max(pos2(area.min.x, area.max.y - strip_h), area.max));
@@ -446,13 +476,14 @@ impl StarUi {
         let w = 132.0;
         let h = w * cam.h as f32 / cam.w.max(1) as f32;
         let r = Rect::from_min_size(view.max - vec2(w + 14.0, h + 10.0), vec2(w, h));
-        p.rect_filled(r, 4.0, theme::bg().gamma_multiply(0.85));
-        p.rect_stroke(r, 4.0, Stroke::new(1.0, theme::muted()), egui::StrokeKind::Inside);
-        let m = theme::muted().gamma_multiply(0.5);
+        let line = theme::on_stage(theme::muted());
+        p.rect_filled(r, theme::round(4), if theme::hosted() { theme::stage(false) } else { theme::bg().gamma_multiply(0.85) });
+        p.rect_stroke(r, theme::round(4), Stroke::new(1.0, line), egui::StrokeKind::Inside);
+        let m = line.gamma_multiply(0.5);
         p.line_segment([r.center() - vec2(6.0, 0.0), r.center() + vec2(6.0, 0.0)], Stroke::new(1.0, m));
         p.line_segment([r.center() - vec2(0.0, 6.0), r.center() + vec2(0.0, 6.0)], Stroke::new(1.0, m));
-        p.circle_filled(r.min + vec2(at.0 * w, at.1 * h), 4.0, if theme::night() { theme::text() } else { EDGE });
-        p.text(r.left_top() - vec2(0.0, 4.0), Align2::LEFT_BOTTOM, "star in the whole frame", FontId::proportional(12.0), theme::muted());
+        p.circle_filled(r.min + vec2(at.0 * w, at.1 * h), 4.0, if theme::red() { theme::text() } else { EDGE });
+        p.text(r.left_top() - vec2(0.0, 4.0), Align2::LEFT_BOTTOM, "star in the whole frame", FontId::proportional(12.0), line);
     }
 
     fn strip(&self, p: &egui::Painter, r: Rect) {
@@ -496,6 +527,12 @@ impl StarUi {
         ui.add_space(4.0);
         if let Some(m) = self.msg.clone() {
             theme::note(ui, theme::warn(), m);
+        }
+        if let Some(m) = self.notice.clone() {
+            theme::note(ui, theme::good(), m);
+            if theme::link(ui, "OK") {
+                self.notice = None;
+            }
         }
         if step != Step::Check {
             self.reported = false;
@@ -638,9 +675,13 @@ impl StarUi {
     }
 
     fn equipment(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> Out {
-        lead(ui, "Your imaging setup, through its ASCOM drivers. Only the camera is a must; with a focuser and a mount the app does the defocusing and keeps the star in the middle.");
+        let hosted = host::active();
+        lead(ui, if hosted { "BrightCAL uses the equipment that is connected in NINA. Only the camera is a must; with a focuser and a mount it does the defocusing and keeps the star in the middle." } else { "Your imaging setup, through its ASCOM drivers. Only the camera is a must; with a focuser and a mount the app does the defocusing and keeps the star in the middle." });
         ui.add_space(8.0);
         let on = self.engine.is_some();
+        if hosted {
+            self.host_rows(ui, s, on);
+        }
         // fixed once: a row that is a little too wide must not widen the next
         let row_w = ui.available_width();
         for (k, list) in self.drivers.clone() {
@@ -694,43 +735,48 @@ impl StarUi {
             ui.add_space(4.0);
         }
         let real: Vec<bool> = Kind::ALL.iter().filter_map(|k| s.star_devices.get(k.ascom())).filter(|d| !d.0.is_empty()).map(|d| d.0 == SIM).collect();
-        let mixed = real.contains(&true) && real.contains(&false);
+        let mixed = !hosted && real.contains(&true) && real.contains(&false);
         if mixed {
             theme::note(ui, theme::warn(), "The BrightCAL simulator can't be mixed with ASCOM drivers. Choose it for every device, or for none.");
         }
         ui.add_space(8.0);
-        let has_cam = s.star_devices.get(Kind::Camera.ascom()).map(|d| !d.0.is_empty()).unwrap_or(false);
+        let has_cam = if hosted { host::name_of(Kind::Camera).is_ok() } else { s.star_devices.get(Kind::Camera.ascom()).map(|d| !d.0.is_empty()).unwrap_or(false) };
         if !on {
-            if !has_cam && self.auto.is_none() {
-                ui.label(RichText::new("Choose your camera to go on.").color(theme::muted()));
+            if !has_cam && (hosted || self.auto.is_none()) {
+                ui.label(RichText::new(if hosted { "Connect the camera in NINA to go on." } else { "Choose your camera to go on." }).color(theme::muted()));
             } else if !mixed {
-                if self.auto.is_some() {
+                if self.auto.is_some() && !hosted {
                     simulate(s);
                 }
-                if self.go(ui, "Connect") {
+                if self.go(ui, if hosted { "Use this equipment" } else { "Connect" }) {
+                    self.practise = false;
                     self.connect(s, ui.ctx());
                 }
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if theme::link(ui, "Practise with BrightCAL's simulator") {
-                    simulate(s);
+                    if hosted {
+                        self.practise = true;
+                    } else {
+                        simulate(s);
+                    }
                     self.connect(s, ui.ctx());
                 }
-                if theme::link(ui, "Refresh the lists") {
+                if !hosted && theme::link(ui, "Refresh the lists") {
                     self.refresh();
                 }
             });
-            more(ui, "Before you start", "Connect the same devices in your imaging program first if you like, but most camera drivers only allow one program at a time: disconnect the camera there. Stop autoguiding: an off-axis guider can't see a star out of focus. Start with the star sharp or already defocused to a ring, with the telescope cooled to the outside temperature.");
+            more(ui, "Before you start", if hosted { "Stop guiding, loops and sequences: an off-axis guider can't see a star out of focus, and the camera can only do one thing at a time. While the star test runs, NINA can't use the camera for anything else. Start with the star sharp or already defocused to a ring, with the telescope cooled to the outside temperature." } else { "Connect the same devices in your imaging program first if you like, but most camera drivers only allow one program at a time: disconnect the camera there. Stop autoguiding: an off-axis guider can't see a star out of focus. Start with the star sharp or already defocused to a ring, with the telescope cooled to the outside temperature." });
             ui.add_space(12.0);
-            if theme::link(ui, "Back to the start") {
+            if !hosted && theme::link(ui, "Back to the start") {
                 return Out::Leave;
             }
         } else {
             let cam = self.engine.as_ref().and_then(|e| e.shown.lock().unwrap().cam.clone());
             let all_in = self.engine.as_ref().map(|e| e.devices.iter().all(|d| d.1.status().is_some())).unwrap_or(false);
             if matches!(&cam, Some(Ok(c)) if c.eight_bit()) {
-                theme::note(ui, theme::warn(), "The camera seems to be in 8-bit mode. Faint corner stars are hard to measure that way. Disconnect below, press Setup next to the camera, choose the highest bit depth there, and connect again. You can also go on as it is.");
+                theme::note(ui, theme::warn(), if hosted { "The camera seems to be in 8-bit mode. Faint corner stars are hard to measure that way. If its settings in NINA offer a higher bit depth, use that. You can also go on as it is." } else { "The camera seems to be in 8-bit mode. Faint corner stars are hard to measure that way. Disconnect below, press Setup next to the camera, choose the highest bit depth there, and connect again. You can also go on as it is." });
                 ui.add_space(8.0);
             }
             if matches!(cam, Some(Ok(_))) && all_in {
@@ -745,12 +791,55 @@ impl StarUi {
                 });
             }
             ui.add_space(6.0);
-            if theme::link(ui, "Disconnect") {
+            if theme::link(ui, if hosted { "Stop using this equipment" } else { "Disconnect" }) {
                 self.engine = None;
                 self.picture = None;
             }
         }
         Out::Stay
+    }
+
+    /// Inside NINA: what is connected there, and the telescope's screws.
+    fn host_rows(&mut self, ui: &mut egui::Ui, s: &mut Settings, on: bool) {
+        for k in Kind::ALL {
+            let (t, c) = match &self.engine {
+                Some(e) if k == Kind::Camera || e.device(k).is_some() => device_line(e, k),
+                Some(_) => ("not used".into(), theme::muted()),
+                None => match host::name_of(k) {
+                    Ok(n) => (n, theme::text()),
+                    Err(e) => (e, theme::muted()),
+                },
+            };
+            ui.horizontal(|ui| {
+                tag(ui, 96.0, RichText::new(k.label()).size(15.0));
+                ui.add(egui::Label::new(RichText::new(t).color(c)).wrap());
+            });
+        }
+        let (all, _) = layouts::all();
+        if all.len() > 1 {
+            ui.horizontal(|ui| {
+                tag(ui, 96.0, RichText::new("Telescope").size(15.0));
+                ui.add_enabled_ui(!on, |ui| {
+                    let mut id = self.flow.layout.id.clone();
+                    let w = ui.available_width() - 8.0;
+                    egui::ComboBox::from_id_salt("host_layout").width(w).selected_text(self.flow.layout.name.clone()).truncate().show_ui(ui, |ui| {
+                        for l in &all {
+                            ui.selectable_value(&mut id, l.id.clone(), &l.name);
+                        }
+                    });
+                    if id != self.flow.layout.id {
+                        s.guided_layout = id;
+                        self.flow.layout = layout_of(s);
+                    }
+                });
+            });
+        }
+    }
+
+    #[allow(dead_code)] // for the NINA plugin
+    /// Is the equipment in use, so that nothing else should touch it?
+    pub fn in_use(&self) -> bool {
+        self.engine.is_some() && !self.practise
     }
 
     /// Preselect the filter: the one used last, else red.
@@ -798,7 +887,7 @@ impl StarUi {
         let mount = self.mount();
         let mut picked = None;
         match &mount {
-            Some(m) if m.parked => theme::note(ui, theme::warn(), "The mount is parked. Unpark it in its own program, and it can be used here."),
+            Some(m) if m.parked => theme::note(ui, theme::warn(), if host::active() { "The mount is parked. Unpark it in NINA, and it can be used here." } else { "The mount is parked. Unpark it in its own program, and it can be used here." }),
             Some(m) if m.can_slew => {
                 let list = star::candidates(m.sidereal, m.lat);
                 if !list.is_empty() {
@@ -1580,8 +1669,8 @@ fn focuser_panel(ui: &mut egui::Ui, flow: &mut Flow, e: &mut Engine, typed: &mut
     let p = ui.painter();
     let bar = Rect::from_min_size(r.min + vec2(0.0, 18.0), vec2(r.width(), 10.0));
     let x = |v: f32| bar.min.x + bar.width() * (v / max.max(1) as f32).clamp(0.0, 1.0);
-    p.rect_filled(bar, 5.0, theme::raised());
-    p.rect_filled(Rect::from_min_max(bar.min, pos2(x(pos as f32), bar.max.y)), 5.0, theme::accent());
+    p.rect_filled(bar, theme::round(5), theme::raised());
+    p.rect_filled(Rect::from_min_max(bar.min, pos2(x(pos as f32), bar.max.y)), theme::round(5), theme::accent());
     p.line_segment([pos2(x(pos as f32), bar.min.y - 3.0), pos2(x(pos as f32), bar.max.y + 3.0)], Stroke::new(3.0, theme::text()));
     if let Some(f) = focus {
         let c = theme::highlight();
@@ -1723,5 +1812,35 @@ fn to_img(p: &Picture) -> Option<Img> {
             Some(Img { w, h, rgb })
         }
         _ => None,
+    }
+}
+
+/// The top bar's left part: logo, progress and step. `right` adds buttons.
+pub fn bar(ui: &mut egui::Ui, number: usize, title: &str, right: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        crate::logo::wordmark(ui, 24.0);
+        ui.add_space(18.0);
+        let n = Step::ALL.len();
+        let seg = 40.0f32.min((ui.available_width() - 480.0) / n as f32).max(14.0);
+        let (r, _) = ui.allocate_exact_size(vec2(seg * n as f32, 22.0), egui::Sense::hover());
+        for i in 0..n {
+            let (h, col) = match (i + 1).cmp(&number) {
+                std::cmp::Ordering::Less => (5.0, theme::accent().gamma_multiply(0.7)),
+                std::cmp::Ordering::Equal => (8.0, theme::accent()),
+                std::cmp::Ordering::Greater => (5.0, theme::raised()),
+            };
+            let c = pos2(r.left() + (i as f32 + 0.5) * seg, r.center().y);
+            ui.painter().rect_filled(Rect::from_center_size(c, vec2(seg - 5.0, h)), theme::round(3), col);
+        }
+        ui.add_space(10.0);
+        ui.label(RichText::new(format!("Star test: {title}")).color(theme::muted()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+    });
+}
+
+/// The Advanced switch.
+pub fn advanced(ui: &mut egui::Ui, on: &mut bool) {
+    if ui.selectable_label(*on, RichText::new("Advanced").size(14.5)).clicked() {
+        *on = !*on;
     }
 }

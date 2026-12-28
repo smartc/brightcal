@@ -19,7 +19,7 @@ BrightCAL is guided electronic collimation software for **Ritchey-Chretien teles
 
 ## Guided Mode
 
-The app opens on a choice: **Bench collimation** (this section), **Star test** (below) or **Manual mode** (the classic window). *Start* in the top bar comes back to it. Guided Mode has a slim top bar (step progress, camera status, **Night** for a red display, **Advanced**), the live view, and one step card on the right with a single main button. **Advanced** opens a drawer with snapshots, the step list, the turn log, every manual panel and *Switch to manual mode* (the classic window, which has a **Guided mode** button to come back). Screenshots of each step are in `docs/ui/`. Everything is saved as you go to `guided_session.json` next to the settings, and the app offers to resume an unfinished session. Starting a new one keeps the old file under a dated name.
+The app opens on a choice: **Bench collimation** (this section), **Star test** (below) or **Manual mode** (the classic window). *Start* in the top bar comes back to it. Guided Mode has a slim top bar (step progress, camera status, **Advanced**), the live view, and one step card on the right with a single main button. **Advanced** opens a drawer with snapshots, the step list, the turn log, every manual panel and *Switch to manual mode* (the classic window, which has a **Guided mode** button to come back). Screenshots of each step are in `docs/ui/`. Everything is saved as you go to `guided_session.json` next to the settings, and the app offers to resume an unfinished session. Starting a new one keeps the old file under a dated name.
 
 **Calibration**
 

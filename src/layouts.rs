@@ -186,7 +186,7 @@ pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &Diagram
     match m {
         Mirror::Primary => {
             // mirror in its cell
-            p.circle_filled(c, tube_r * 0.72, Color32::from_gray(45));
+            p.circle_filled(c, tube_r * 0.72, crate::theme::grey(45));
             p.circle_stroke(c, tube_r * 0.72, Stroke::new(1.0, weak));
         }
         Mirror::Secondary => {
@@ -196,10 +196,10 @@ pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &Diagram
                 let d = Vec2::new(a.cos(), a.sin());
                 p.line_segment([c + d * tube_r * 0.30, c + d * tube_r], Stroke::new(1.5, weak));
             }
-            p.circle_filled(c, tube_r * 0.42, Color32::from_gray(55));
+            p.circle_filled(c, tube_r * 0.42, crate::theme::grey(55));
             p.circle_stroke(c, tube_r * 0.42, Stroke::new(1.0, weak));
             if layout.centre_bolt {
-                p.circle_filled(c, 5.0, Color32::from_gray(150));
+                p.circle_filled(c, 5.0, crate::theme::grey(150));
             }
         }
     }
@@ -216,17 +216,17 @@ pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &Diagram
         let dir = Vec2::new(a.sin(), -a.cos());
         let pos = c + dir * screw_r;
         let hi = style.highlight == Some(i);
-        let col = if hi && !style.highlight_lock { crate::theme::highlight() } else { Color32::from_gray(200) };
+        let col = if hi && !style.highlight_lock { crate::theme::highlight() } else { crate::theme::grey(200) };
         p.circle_filled(pos, big, col);
-        p.circle_stroke(pos, big, Stroke::new(1.0, Color32::BLACK));
+        p.circle_stroke(pos, big, Stroke::new(1.0, crate::theme::grey(0)));
         if s.lock {
             let la = a + 0.30;
             let lp = c + Vec2::new(la.sin(), -la.cos()) * screw_r;
             let lit = (hi && style.highlight_lock) || style.all_locks;
-            let lcol = if lit { crate::theme::highlight() } else { Color32::from_gray(140) };
+            let lcol = if lit { crate::theme::highlight() } else { crate::theme::grey(140) };
             let lr = if style.all_locks { 6.5 } else { 4.5 };
             p.circle_filled(lp, lr, lcol);
-            p.circle_stroke(lp, lr, Stroke::new(1.0, Color32::BLACK));
+            p.circle_stroke(lp, lr, Stroke::new(1.0, crate::theme::grey(0)));
             if style.all_locks && style.turn_dir != 0.0 {
                 turn_arrow(&p, lp, lr + 8.0, style.turn_dir, crate::theme::highlight());
             }

@@ -28,8 +28,6 @@ pub struct Settings {
     pub scope_ae_max_ms: f32,
     /// Classic window with every panel, instead of Guided Mode (the default).
     pub manual_mode: bool,
-    /// Red display for use at night.
-    pub night_mode: bool,
     /// In Guided Mode, also draw the full measuring overlay.
     pub guided_full_overlay: bool,
     /// Chosen mirror layout (see layouts.rs).
@@ -149,4 +147,15 @@ pub fn write_png(path: &Path, w: usize, h: usize, rgb: &[u8]) -> Result<(), Stri
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().map_err(|e| e.to_string())?;
     wr.write_image_data(rgb).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_from_before_night_mode_was_dropped_still_loads() {
+        let s: Settings = serde_json::from_str(r#"{"night_mode": true, "star_filter": "R"}"#).unwrap();
+        assert_eq!(s.star_filter, "R");
+    }
 }

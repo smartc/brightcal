@@ -2,6 +2,7 @@
 
 use crate::camera::{self, BackendKind, CameraInfo};
 use crate::detect::{self, Circle, DetectResult, DetectWorker, Job};
+use crate::log::timestamp;
 use crate::imgproc::{ProcSettings, Processed, Processor};
 use crate::overlay::{self, ImagePen, OverlaySettings, OverlayState, RefMode, ScreenPen};
 use crate::raster::RgbImage;
@@ -10,7 +11,7 @@ use crate::source::{self, Capture, ControlSpec, ImageSource};
 use crate::twopos;
 use egui::{Color32, PointerButton, Pos2, Rect, RichText, Sense, Vec2};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 #[path = "guided_ui.rs"]
 pub(crate) mod guided_ui;
@@ -121,8 +122,7 @@ pub struct App {
     det_new: bool,
     guided: guided_ui::GuidedUi,
     advanced_open: bool,
-    /// Night mode the theme was last built for.
-    theme_night: Option<bool>,
+    themed: bool,
     /// Steps already captured by BRIGHTCAL_SHOT_STEPS.
     shots_done: Vec<String>,
 }
@@ -166,7 +166,7 @@ impl App {
             det_new: false,
             guided,
             advanced_open: false,
-            theme_night: None,
+            themed: false,
             shots_done: Vec::new(),
         };
         app.refresh_cameras();
@@ -1448,30 +1448,13 @@ fn control_widget(ui: &mut egui::Ui, sp: &ControlSpec) -> Option<(String, f64, b
     }
 }
 
-fn timestamp() -> String {
-    let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-    let days = secs.div_euclid(86400);
-    let tod = secs.rem_euclid(86400);
-    // civil-from-days (Howard Hinnant)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}_{:02}{:02}{:02}Z", tod / 3600, tod / 60 % 60, tod % 60)
-}
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.theme_night != Some(self.s.night_mode) {
-            crate::theme::apply(&ctx, self.s.night_mode);
-            self.theme_night = Some(self.s.night_mode);
+        if !self.themed {
+            crate::theme::apply(&ctx);
+            self.themed = true;
         }
         self.pump(&ctx);
         self.guided_tick();
@@ -1643,15 +1626,7 @@ impl App {
             let h = 500.0f32.min(full.height() - 20.0);
             let area = Rect::from_center_size(full.center(), Vec2::new(w, h));
             ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                ui.horizontal(|ui| {
-                    crate::logo::wordmark(ui, 48.0, theme::night());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let night = self.s.night_mode;
-                        if ui.selectable_label(night, RichText::new("Night").size(14.5)).clicked() {
-                            self.s.night_mode = !night;
-                        }
-                    });
-                });
+                crate::logo::wordmark(ui, 48.0);
                 ui.add_space(18.0);
                 ui.label(RichText::new("What are you doing today?").size(24.0).strong());
                 ui.add_space(12.0);
@@ -1698,8 +1673,6 @@ impl App {
     }
 
     fn star_home(&mut self, ui: &mut egui::Ui) {
-        use crate::star_flow::Step;
-        use crate::theme;
         let Some(mut star) = self.star.take() else {
             self.home = Home::Start;
             return;
@@ -1709,38 +1682,15 @@ impl App {
         crate::help::window(&ctx, &mut self.guided.show_help);
         let help = &mut self.guided.show_help;
         let mut start = false;
-        let mut out = star.show(ui, &mut self.s, |ui, s, adv, number, title| {
-            ui.horizontal(|ui| {
-                crate::logo::wordmark(ui, 24.0, theme::night());
-                ui.add_space(18.0);
-                let seg = 40.0;
-                let n = Step::ALL.len();
-                let (r, _) = ui.allocate_exact_size(Vec2::new(seg * n as f32, 22.0), egui::Sense::hover());
-                for i in 0..n {
-                    let (h, col) = match (i + 1).cmp(&number) {
-                        std::cmp::Ordering::Less => (5.0, theme::accent().gamma_multiply(0.7)),
-                        std::cmp::Ordering::Equal => (8.0, theme::accent()),
-                        std::cmp::Ordering::Greater => (5.0, theme::raised()),
-                    };
-                    let c = Pos2::new(r.left() + (i as f32 + 0.5) * seg, r.center().y);
-                    ui.painter().rect_filled(Rect::from_center_size(c, Vec2::new(seg - 5.0, h)), egui::CornerRadius::same(3), col);
+        let mut out = star.show(ui, &mut self.s, |ui, _, adv, number, title| {
+            crate::star_ui::bar(ui, number, title, |ui| {
+                if ui.selectable_label(false, RichText::new("Start").size(14.5)).on_hover_text("Leave the star test: back to the first screen, for the bench or manual mode").clicked() {
+                    start = true;
                 }
-                ui.add_space(10.0);
-                ui.label(RichText::new(format!("Star test: {title}")).color(theme::muted()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(false, RichText::new("Start").size(14.5)).on_hover_text("Leave the star test: back to the first screen, for the bench or manual mode").clicked() {
-                        start = true;
-                    }
-                    if ui.selectable_label(*help, RichText::new("Help").size(14.5)).clicked() {
-                        *help = !*help;
-                    }
-                    if ui.selectable_label(*adv, RichText::new("Advanced").size(14.5)).clicked() {
-                        *adv = !*adv;
-                    }
-                    if ui.selectable_label(s.night_mode, RichText::new("Night").size(14.5)).on_hover_text("Red display that keeps your night vision").clicked() {
-                        s.night_mode = !s.night_mode;
-                    }
-                });
+                if ui.selectable_label(*help, RichText::new("Help").size(14.5)).clicked() {
+                    *help = !*help;
+                }
+                crate::star_ui::advanced(ui, adv);
             });
         });
         if start && star.ask_leave() {
@@ -1765,7 +1715,7 @@ impl App {
         let top = egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(16, 10));
         egui::Panel::top("g_top").frame(top).show(ui, |ui| {
             ui.horizontal(|ui| {
-                crate::logo::wordmark(ui, 24.0, theme::night());
+                crate::logo::wordmark(ui, 24.0);
                 ui.add_space(18.0);
                 // step progress: one segment per step, a gap between calibration and collimation
                 let steps = crate::guided::Step::ALL;
@@ -1805,10 +1755,6 @@ impl App {
                     }
                     if ui.selectable_label(adv, RichText::new("Advanced").size(14.5)).clicked() {
                         self.advanced_open = !adv;
-                    }
-                    let night = self.s.night_mode;
-                    if ui.selectable_label(night, RichText::new("Night").size(14.5)).on_hover_text("Red display that keeps your night vision").clicked() {
-                        self.s.night_mode = !night;
                     }
                     ui.add_space(8.0);
                     let (txt, col) = match &self.capture {

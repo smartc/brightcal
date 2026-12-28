@@ -26,8 +26,8 @@ pub const DAY: Palette = Palette {
     dot: [0xff, 0x9a, 0x1f],
 };
 
-/// All red, for Night mode.
-pub const NIGHT: Palette = Palette {
+/// All red, for a red display.
+pub const RED: Palette = Palette {
     bg: [0x14, 0x0a, 0x0a],
     ring: [0xff, 0x3b, 0x30],
     screw: [0xb3, 0x26, 0x2b],
@@ -66,9 +66,9 @@ fn col(c: [u8; 3]) -> egui::Color32 {
 }
 
 /// Draw the logo centred at `centre`, `size` points across.
-pub fn paint(p: &egui::Painter, centre: egui::Pos2, size: f32, night: bool) {
+pub fn paint(p: &egui::Painter, centre: egui::Pos2, size: f32, red: bool) {
     let k = size / VIEW;
-    for s in shapes(if night { &NIGHT } else { &DAY }) {
+    for s in shapes(if red { &RED } else { &DAY }) {
         let at = centre + egui::vec2((s.c.0 - 124.0) * k, (s.c.1 - 124.0) * k);
         if let Some(f) = s.fill {
             p.circle_filled(at, s.r * k, col(f));
@@ -80,12 +80,12 @@ pub fn paint(p: &egui::Painter, centre: egui::Pos2, size: f32, night: bool) {
 }
 
 /// Logo + "BrightCAL" wordmark ("CAL" in the accent colour).
-pub fn wordmark(ui: &mut egui::Ui, size: f32, night: bool) {
+pub fn wordmark(ui: &mut egui::Ui, size: f32) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-        paint(ui.painter(), r.center(), size, night);
+        paint(ui.painter(), r.center(), size, crate::theme::red());
         ui.add_space(size * 0.15);
-        let t = if night { crate::theme::text() } else { egui::Color32::from_rgb(0xe8, 0xea, 0xee) };
+        let t = if crate::theme::hosted() { crate::theme::text() } else { egui::Color32::from_rgb(0xe8, 0xea, 0xee) };
         let fs = size * 0.62;
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label(egui::RichText::new("Bright").size(fs).strong().color(t));
@@ -103,8 +103,8 @@ pub fn pdf_ops(x: f32, y: f32, size: f32) -> Vec<Op> {
 }
 
 /// RGBA pixels of the logo, `n`×`n` (anti-aliased), for the window icon.
-pub fn rgba(n: usize, night: bool) -> Vec<u8> {
-    let shapes = shapes(if night { &NIGHT } else { &DAY });
+pub fn rgba(n: usize, red: bool) -> Vec<u8> {
+    let shapes = shapes(if red { &RED } else { &DAY });
     let k = n as f32 / VIEW;
     let mut out = vec![0u8; n * n * 4];
     const SS: usize = 4; // supersamples per axis
@@ -206,8 +206,8 @@ mod tests {
         let c = (124 * 248 + 124) * 4; // centre: orange dot, opaque
         assert_eq!(&px[c..c + 4], &[0xff, 0x9a, 0x1f, 255]);
         assert_eq!(px[3], 0); // corner transparent
-        let night = rgba(248, true);
-        assert_eq!(&night[c..c + 3], &[0xff, 0x3b, 0x30]);
+        let red = rgba(248, true);
+        assert_eq!(&red[c..c + 3], &[0xff, 0x3b, 0x30]);
         let ico = ico(&[16, 32, 48, 256]);
         assert_eq!(&ico[0..6], &[0, 0, 1, 0, 4, 0]);
         assert_eq!(&ico[6 + 16 * 4 + 1..6 + 16 * 4 + 4], b"PNG");

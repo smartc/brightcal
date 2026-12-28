@@ -5,6 +5,7 @@ mod ascom;
 mod camera;
 mod guide;
 mod help;
+mod host;
 mod guided;
 mod guided_selftest;
 mod layouts;
@@ -29,6 +30,7 @@ mod theme;
 mod twopos;
 #[cfg(all(windows, feature = "uvc"))]
 mod uvc;
+mod widgets;
 
 fn main() -> eframe::Result {
     let migrated = settings::migrate_from_ocal();

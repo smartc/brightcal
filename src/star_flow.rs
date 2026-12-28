@@ -111,7 +111,10 @@ pub struct Session {
 }
 
 pub fn path() -> PathBuf {
-    crate::settings::config_path().with_file_name("star_session.json")
+    // NINA may deliver pictures the other way up than the ASCOM driver, and
+    // what was learned belongs to one orientation: keep the two apart
+    let name = if crate::host::active() { "star_session_nina.json" } else { "star_session.json" };
+    crate::settings::config_path().with_file_name(name)
 }
 
 impl Session {

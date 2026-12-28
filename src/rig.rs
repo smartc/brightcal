@@ -95,7 +95,7 @@ pub enum Cmd {
     Stop,
 }
 
-trait Driver {
+pub trait Driver {
     fn poll(&mut self) -> Result<State, String>;
     fn run(&mut self, c: &Cmd) -> Result<(), String>;
 }
@@ -241,6 +241,9 @@ pub fn open(kind: Kind, id: &str, name: &str, world: &Shared) -> Device {
     let w = world.clone();
     if id == SIM {
         return Device::start("Simulator", move || Ok(Box::new(SimDev { kind, w, target: None }) as Box<dyn Driver>));
+    }
+    if id == crate::host::HOST {
+        return Device::start(name, move || Ok(Box::new(crate::host::HostDev(kind)) as Box<dyn Driver>));
     }
     let id = id.to_string();
     Device::start(name, move || ascom_driver(kind, &id))
@@ -460,15 +463,14 @@ impl CamInfo {
 /// Some drivers give a wrong MaxADU. If a picture has brighter pixels than
 /// `max` (the value in use), this is a better one. `wrong`: the driver's value
 /// is already known to be wrong.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn better_max(px: &[i32], bin: usize, max: u16, wrong: bool) -> Option<u16> {
-    let top = px.iter().copied().max().unwrap_or(0);
+pub fn better_max<T: Copy + Into<i32>>(px: &[T], bin: usize, max: u16, wrong: bool) -> Option<u16> {
+    let top = px.iter().map(|&v| v.into()).max().unwrap_or(0);
     // binning may add pixels up: that says nothing about a single one
     if !wrong && top <= max as i32 * (bin * bin) as i32 {
         return None;
     }
     // many pixels stuck at the top of a 10, 12 or 14-bit range: that is it
-    let full = [1023, 4095, 16383].into_iter().find(|&l| l == top && px.iter().filter(|&&v| v == l).count() >= 20);
+    let full = [1023, 4095, 16383].into_iter().find(|&l| l == top && px.iter().filter(|&&v| v.into() == l).count() >= 20);
     let new = match full {
         Some(l) if bin == 1 => l as u16,
         _ if top > max as i32 => 65535,
@@ -515,6 +517,9 @@ impl StarCam for SimCam {
 pub fn open_camera(id: &str, name: &str, world: &Shared, real_time: bool) -> Result<Box<dyn StarCam>, String> {
     if id == SIM {
         return Ok(Box::new(SimCam(world.clone(), real_time)));
+    }
+    if id == crate::host::HOST {
+        return Ok(Box::new(crate::host::HostCam::open()?));
     }
     ascom_camera(id, name)
 }
