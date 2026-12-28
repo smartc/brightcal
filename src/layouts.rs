@@ -174,7 +174,7 @@ fn turn_arrow(p: &egui::Painter, c: Pos2, r: f32, dir: f32, col: Color32) {
 /// Draw one mirror's screws, viewed from that mirror's end of the tube with
 /// the focuser at the top. Returns the height used.
 pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &DiagramStyle, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size * 0.76 + 30.0 + 44.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size * 0.76 + 30.0 + 56.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
     let vis = ui.visuals();
     let fg = vis.strong_text_color();
@@ -231,10 +231,11 @@ pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &Diagram
                 turn_arrow(&p, lp, lr + 8.0, style.turn_dir, crate::theme::highlight());
             }
         }
-        // label outside the screw
+        // label beside the screw, clear of the arrow around it
+        let clear = if hi && style.turn_dir != 0.0 { 1.0 } else { 0.0 };
         let lab_r = match m {
-            Mirror::Primary => screw_r - big - 12.0,
-            Mirror::Secondary => tube_r * 0.42 + 12.0,
+            Mirror::Primary => screw_r - big - 12.0 - 13.0 * clear,
+            Mirror::Secondary => tube_r * 0.42 + 12.0 + 8.0 * clear,
         };
         let lp = c + dir * lab_r;
         p.text(lp, egui::Align2::CENTER_CENTER, &s.label, FontId::proportional(if hi { 20.0 } else { 17.0 }), if hi { crate::theme::highlight() } else { fg });

@@ -33,6 +33,10 @@ pub struct World {
     pub seed: u64,
     /// Unsteady air: px of random distortion in a one-second frame.
     pub air: f32,
+    /// Camera gain, 0.1 dB as ZWO counts it; 100 is normal.
+    pub gain: i32,
+    /// Glow and spikes around the bright star, as real optics have them.
+    pub glow: f32,
     pub target: (f64, f64),
     pub w: usize,
     pub h: usize,
@@ -84,6 +88,8 @@ impl World {
             stars,
             seed: s,
             air: 0.0,
+            gain: 100,
+            glow: 0.0,
             target: (3.4054, 49.861),
             w,
             h,
@@ -106,6 +112,10 @@ impl World {
         };
         t.0 += d.0;
         t.1 += d.1;
+        if m == Mirror::Primary {
+            // the mirror also moves along the tube, and focus with it
+            self.best_focus -= 20.0 * turns / self.px_per_step;
+        }
         self.sag.0 += p * d.0;
         self.sag.1 += p * d.1;
     }
@@ -159,7 +169,18 @@ impl World {
             let ast = (3.0 * nat.0 + 12.0 * bh.0 + air[0], 3.0 * nat.1 + 12.0 * bh.1 + air[1]);
             let c = (13.0 * coma.0 + air[2], 13.0 * coma.1 + air[3]);
             let rays = if flux > 0.5 { 150 } else { 60 };
-            let light = flux * 2.5e7 * exp_s as f32 / (rays * rays) as f32;
+            if self.glow > 0.0 && flux > 0.5 {
+                let a = self.glow * flux * 1500.0 * 10f32.powf((self.gain - 100) as f32 / 200.0) * exp_s as f32;
+                for (i, v) in img.iter_mut().enumerate() {
+                    let (gx, gy) = ((i % w) as f32 - sx, (i / w) as f32 - sy);
+                    let q = gx.hypot(gy);
+                    if q < 400.0 {
+                        let spike = if gx.abs().min(gy.abs()) < 3.0 { 2.0 } else { 0.0 };
+                        *v += a * (1.0 + spike) / (1.0 + (q / 70.0).powi(2)).powf(1.5);
+                    }
+                }
+            }
+            let light = flux * 2.5e7 * 10f32.powf((self.gain - 100) as f32 / 200.0) * exp_s as f32 / (rays * rays) as f32;
             for i in 0..rays {
                 for j in 0..rays {
                     let p = ((i as f32 + rnd(&mut seed)) / rays as f32 * 2.0 - 1.0, (j as f32 + rnd(&mut seed)) / rays as f32 * 2.0 - 1.0);
@@ -238,6 +259,24 @@ mod tests {
         assert!((d.r - 50.0).abs() < 2.5, "{d:?}");
         assert!((d.hr / d.r - 0.47).abs() < 0.05, "{d:?}");
         assert!(mag(d.stretch) < 1.5, "{d:?}");
+    }
+
+    #[test]
+    fn the_glow_around_a_bright_star_is_not_the_star() {
+        for (px, bin) in [(50.0, 1), (50.0, 2), (-32.0, 1), (100.0, 2)] {
+            let mut w = centred(1);
+            w.glow = 0.2;
+            w.focuser = (w.best_focus + px / w.px_per_step) as i32;
+            let raw = w.shoot(None, bin, 2.0);
+            let b = bin as f32;
+            for guess in [5.0, 25.0, 60.0, 120.0] {
+                let wide = find_stars(&raw, guess / b, 3)[0];
+                let t = tighten(&raw, wide);
+                println!("ring {px}, bin {bin}, looking for {guess}: {:.0} px, tightened {:.0} px", wide.r * b, t.r * b);
+                assert!((t.r * b / px.abs() - 1.0).abs() < 0.3, "{t:?}");
+                assert!((t.x * b - w.w as f32 / 2.0).abs() < 12.0, "{t:?}");
+            }
+        }
     }
 
     #[test]

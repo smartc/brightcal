@@ -19,7 +19,7 @@ BrightCAL is guided electronic collimation software for **Ritchey-Chretien teles
 
 ## Guided Mode
 
-The app opens on a choice: **Bench collimation** (this section) or **Star test** (below). Guided Mode has a slim top bar (step progress, camera status, **Night** for a red display, **Advanced**), the live view, and one step card on the right with a single main button. **Advanced** opens a drawer with snapshots, the step list, the turn log, every manual panel and *Switch to manual mode* (the classic window, which has a **Guided mode** button to come back). Screenshots of each step are in `docs/ui/`. Everything is saved as you go to `guided_session.json` next to the settings, and the app offers to resume an unfinished session. Starting a new one keeps the old file under a dated name.
+The app opens on a choice: **Bench collimation** (this section), **Star test** (below) or **Manual mode** (the classic window). *Start* in the top bar comes back to it. Guided Mode has a slim top bar (step progress, camera status, **Night** for a red display, **Advanced**), the live view, and one step card on the right with a single main button. **Advanced** opens a drawer with snapshots, the step list, the turn log, every manual panel and *Switch to manual mode* (the classic window, which has a **Guided mode** button to come back). Screenshots of each step are in `docs/ui/`. Everything is saved as you go to `guided_session.json` next to the settings, and the app offers to resume an unfinished session. Starting a new one keeps the old file under a dated name.
 
 **Calibration**
 
@@ -51,6 +51,16 @@ Finishes the collimation of a Ritchey-Chretien on a real star with the imaging c
 5. **Lock the primary** and check that nothing moved.
 6. **Corner stars**: stars all over the frame are measured for stretch. The symmetric part is normal for an RC; the part that differs between opposite corners is taken out with the secondary, to within 5 %. Never the centre bolt.
 7. **Final check**: the centre star again, the other side of focus, and a PDF report.
+
+**Measure first, then decide:** *Only measure* reads the centre star (with the locks still tight) or the corners without asking for a turn. *Adjust the primary* or *Adjust the secondary* then starts the turns, if you want them. *Skip the corners* on the lock step goes straight to the final check.
+
+**Tight screws:** every turn has a *too tight to turn* button. Put the screw back where it was; the app then learns that screw the other way, or adjusts with other turns, and does not ask for that direction again until there is room. *Give all the screws more room* loosens all the screws of a mirror equally, 1/8 turn at a time, then finds focus again. It is not offered for a mirror held by a centre bolt. Learning turns go the opposite way to the last time, so that they don't pile up.
+
+**Done** on the final check ends the star test. If there is no report yet, or the focuser is still away from focus, it asks about that first.
+
+**Focus** is found once and then only used: turned screws or a misread star never change it. The app measures it the first time it needs it, or you set it: *Advanced* shows the focuser's position and range as a bar with focus marked, and has *Go to* a position, *Go to focus*, *Set as focus*, *Use current position as focus* and *Measure focus*. A position you set is never changed by the app. It is remembered for the next session with the same focuser. If the star grows when it should shrink, the app undoes the move and says so.
+
+**Exposure and gain** can be changed at any time, also while the app is busy; they apply from the next frame.
 
 The limits are provisional. An off-axis guider cannot guide on defocused stars: stop guiding, the app re-centres the star itself. `BrightCAL.exe --selftest-star [seed]` runs the whole test on the simulator without a window (`--fine` adds fine-tuning).
 

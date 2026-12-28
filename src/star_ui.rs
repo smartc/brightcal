@@ -47,6 +47,12 @@ pub struct StarUi {
     pictures: [Option<Img>; 4],
     locks_loose: bool,
     advanced: bool,
+    /// Focuser position typed in.
+    goto: String,
+    /// Asking whether anything is left to do before leaving.
+    leaving: bool,
+    /// A report of the results on screen was made.
+    reported: bool,
     msg: Option<String>,
     last_save: Instant,
     /// Screenshot runs press the main button by themselves.
@@ -60,7 +66,7 @@ impl StarUi {
     pub fn new(s: &Settings, stamp: fn() -> String) -> StarUi {
         let old = Session::load().unwrap_or_default();
         // keep what was learned, start the test itself afresh
-        let ses = Session { knobs: old.knobs, maps_for: old.maps_for, learned: old.learned, started: stamp(), ..Default::default() };
+        let ses = Session { knobs: old.knobs, maps_for: old.maps_for, learned: old.learned, learn_dirs: old.learn_dirs, focuser: old.focuser, started: stamp(), ..Default::default() };
         let auto = std::env::var("BRIGHTCAL_STAR_AUTO").is_ok();
         let seed = std::env::var("BRIGHTCAL_SIM_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| if auto { 11 } else { clock() });
         let mut ui = StarUi {
@@ -77,7 +83,10 @@ impl StarUi {
             picture: None,
             pictures: Default::default(),
             locks_loose: false,
-            advanced: false,
+            advanced: std::env::var("BRIGHTCAL_STAR_ADVANCED").is_ok(),
+            goto: String::new(),
+            leaving: false,
+            reported: false,
             msg: None,
             last_save: Instant::now(),
             auto: auto.then(Instant::now),
@@ -98,7 +107,10 @@ impl StarUi {
 
     /// Name of what is on screen, for screenshot runs.
     pub fn label(&self) -> String {
-        let st = format!("Star{:?}{}", self.flow.s.step, if self.flow.fine().is_some() { "Fine" } else if self.flow.no_look { "Skipped" } else { "" });
+        let st = format!("Star{:?}{}", self.flow.s.step, if self.leaving { "Leaving" } else if self.flow.fine().is_some() { "Fine" } else if self.flow.no_look { "Skipped" } else if self.flow.backing.is_some() { "Room" } else if self.flow.look_only { "Look" } else { "" });
+        if self.flow.ask.is_some() && self.flow.warn.is_none() && self.flow.mirror().is_some_and(|m| self.flow.had_tight(m)) {
+            return format!("{st}Tight");
+        }
         match (&self.flow.ask, self.flow.busy(), self.flow.passed()) {
             (Some(_), ..) => format!("{st}Turn"),
             (_, true, _) => format!("{st}Busy"),
@@ -122,6 +134,12 @@ impl StarUi {
     fn connect(&mut self, s: &Settings, ctx: &egui::Context) {
         self.engine = None;
         let c2 = ctx.clone();
+        // focus belongs to one focuser: the simulator's is no use on a real one
+        let id = s.star_devices.get(Kind::Focuser.ascom()).map(|d| d.0.clone()).unwrap_or_default();
+        if id != self.flow.s.focuser {
+            self.flow.s.focuser = id;
+            self.flow.s.learned.best_focus = None;
+        }
         let learned: Learned = self.flow.s.learned;
         let e = Engine::start(&self.choices(s), learned, s.guided_scope.focal_mm, self.world.clone(), self.auto.is_none(), move || c2.request_repaint());
         self.flow.s.camera = s.star_devices.get(Kind::Camera.ascom()).map(|d| if d.0 == SIM { SIM_NAME.to_string() } else { d.1.clone() }).unwrap_or_default();
@@ -149,6 +167,14 @@ impl StarUi {
     /// The main button of a step (pressed by itself in screenshot runs).
     fn go(&mut self, ui: &mut egui::Ui, text: &str) -> bool {
         let hit = theme::primary(ui, text);
+        self.auto_press() || hit
+    }
+    /// Test hook: a screenshot run presses this button instead of the main one.
+    fn hook(&self, name: &str) -> bool {
+        self.auto.is_some() && !self.hold && self.entered_at.elapsed() > Duration::from_millis(600) && std::env::var("BRIGHTCAL_STAR_PRESS").is_ok_and(|v| v.split(',').any(|x| x == name))
+    }
+    /// Is it time for a screenshot run to press the button of this step?
+    fn auto_press(&mut self) -> bool {
         if let Some(t) = self.auto {
             let skips = self.flow.s.step == Step::Check && !self.flow.no_look && std::env::var("BRIGHTCAL_STAR_SKIP").is_ok();
             if !self.hold && !skips && t.elapsed() > Duration::from_millis(1200) && self.entered_at.elapsed() > Duration::from_millis(600) {
@@ -156,7 +182,67 @@ impl StarUi {
                 return true;
             }
         }
-        hit
+        false
+    }
+
+    /// What is still open: the report, and the focuser away from focus.
+    fn left_over(&self) -> (bool, bool) {
+        let results = self.flow.s.centre.is_some() || self.flow.s.corners.is_some();
+        let defocused = self.engine.as_ref().is_some_and(|e| match (e.state(Kind::Focuser), e.learned.lock().unwrap().best_focus) {
+            (Some(State::Focuser { pos, .. }), Some(f)) => (pos as f32 - f.pos).abs() > 20.0,
+            _ => false,
+        });
+        (results && !self.reported, defocused)
+    }
+    /// The person wants to leave: at once if nothing is left to do.
+    pub fn ask_leave(&mut self) -> bool {
+        self.leaving = self.left_over() != (false, false);
+        !self.leaving
+    }
+    fn leave(&mut self, ui: &mut egui::Ui, s: &Settings) -> Out {
+        instruction(ui, "Before you go");
+        ui.add_space(4.0);
+        if self.working(ui) {
+            return Out::Stay;
+        }
+        if let Some(t) = self.flow.hand_error.clone() {
+            theme::note(ui, theme::warn(), t);
+        }
+        let (report, defocused) = self.left_over();
+        let mut out = Out::Stay;
+        if report {
+            lead(ui, "There is no report of these results yet. They can't be opened again later.");
+            ui.add_space(6.0);
+            if theme::primary(ui, "Create report") {
+                out = self.report(s);
+            }
+            ui.add_space(8.0);
+        }
+        if defocused {
+            lead(ui, "The focuser is still away from focus.");
+            ui.add_space(6.0);
+            let t = "Go back to focus";
+            if if report { theme::secondary(ui, t) } else { theme::primary(ui, t) } {
+                self.flow.by_hand(self.engine.as_mut().unwrap(), Job::Focus);
+            }
+            ui.add_space(8.0);
+        }
+        if report || defocused {
+            if theme::secondary(ui, "Leave as it is") {
+                return Out::Leave;
+            }
+        } else {
+            lead(ui, "All done.");
+            ui.add_space(6.0);
+            if theme::primary(ui, "Leave the star test") {
+                return Out::Leave;
+            }
+        }
+        ui.add_space(6.0);
+        if theme::link(ui, "Stay here") {
+            self.leaving = false;
+        }
+        out
     }
 
     // ------------------------------------------------------------------
@@ -373,8 +459,8 @@ impl StarUi {
         p.rect_filled(r, 0.0, theme::bg());
         let Some(e) = &self.engine else { return };
         let mut items: Vec<(&str, String)> = Vec::new();
-        if let Some(State::Focuser { pos, .. }) = e.state(Kind::Focuser) {
-            items.push(("Focuser", pos.to_string()));
+        if let Some(State::Focuser { pos, max, .. }) = e.state(Kind::Focuser) {
+            items.push(("Focuser", format!("{pos} of {max}")));
         }
         if let Some(State::FilterWheel { names, pos }) = e.state(Kind::FilterWheel) {
             items.push(("Filter", pos.and_then(|i| names.get(i).cloned()).unwrap_or_else(|| "turning".into())));
@@ -411,6 +497,12 @@ impl StarUi {
         if let Some(m) = self.msg.clone() {
             theme::note(ui, theme::warn(), m);
         }
+        if step != Step::Check {
+            self.reported = false;
+        }
+        if self.leaving {
+            return self.leave(ui, s);
+        }
         let mut out = Out::Stay;
         match step {
             Step::Equipment => out = self.equipment(ui, s),
@@ -424,7 +516,8 @@ impl StarUi {
         // leaving a step early still leads to the report
         let open = match step {
             Step::Learn => true,
-            Step::Centre | Step::Corners => self.flow.ask.is_some() || !self.flow.passed(),
+            // after a mere measurement there is a button to go on
+            Step::Centre | Step::Corners => (self.flow.ask.is_some() || !self.flow.passed()) && !(self.flow.look_only && self.flow.now.is_some()) && self.flow.backing.is_none(),
             Step::Check => self.flow.now.is_none() && !self.flow.no_look,
             _ => false,
         };
@@ -440,6 +533,12 @@ impl StarUi {
         }
         if step != Step::Equipment {
             self.exposure_row(ui, s);
+            if self.has(Kind::Focuser) && !self.advanced {
+                ui.add_space(6.0);
+                if theme::link(ui, "Focuser: position, focus, go to…") {
+                    self.advanced = true;
+                }
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if theme::link(ui, "Back") {
@@ -451,7 +550,7 @@ impl StarUi {
                     self.flow.goto(Step::ALL[i - 1], None);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::link(ui, "Leave the star test") {
+                    if theme::link(ui, "Leave the star test") && self.ask_leave() {
                         out = Out::Leave;
                     }
                 });
@@ -465,19 +564,42 @@ impl StarUi {
         let Some(e) = &self.engine else { return };
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().button_padding.x = 5.0;
             ui.label(RichText::new("Exposure ").color(theme::muted()));
-            for (t, v) in [("Auto", 0.0), ("1 s", 1.0), ("2 s", 2.0), ("4 s", 4.0), ("8 s", 8.0), ("15 s", 15.0)] {
+            for (t, v) in [("Auto", 0.0), ("0.2", 0.2), ("0.5", 0.5), ("1 s", 1.0), ("2 s", 2.0), ("4 s", 4.0), ("8 s", 8.0), ("15 s", 15.0)] {
                 ui.selectable_value(&mut s.star_exposure, v, RichText::new(t).size(14.0));
             }
         });
         *e.exposure.lock().unwrap() = (s.star_exposure > 0.0).then_some(s.star_exposure);
-        let (clipped, n) = {
+        let (clipped, n, gain, gain_error) = {
             let x = e.shown.lock().unwrap();
-            (x.clipped, x.averaged)
+            let gain = x.cam.as_ref().and_then(|c| c.as_ref().ok()).and_then(|c| c.gain);
+            (x.clipped, x.averaged, gain, x.gain_error.clone())
         };
+        // also while a job runs: the engine takes it with the next frame
+        if let Some((lo, hi, now)) = gain {
+            let id = ui.scope_id().with("star_gain");
+            let mut wish = e.gain.lock().unwrap();
+            let mut g: i32 = ui.data(|d| d.get_temp(id)).or(*wish).unwrap_or(now);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Gain ").color(theme::muted()));
+                let r = ui.add(egui::Slider::new(&mut g, lo..=hi).logarithmic(lo > 0 && hi / lo >= 20));
+                if r.dragged() {
+                    ui.data_mut(|d| d.insert_temp(id, g));
+                } else {
+                    ui.data_mut(|d| d.remove::<i32>(id));
+                    if (r.drag_stopped() || r.changed()) && g != now {
+                        *wish = Some(g);
+                    }
+                }
+            });
+        }
+        if let Some(t) = gain_error {
+            theme::note(ui, theme::warn(), format!("The camera did not take the gain: {t}"));
+        }
         if clipped {
-            theme::note(ui, theme::warn(), "The star is overexposed. Go shorter, or lower the gain under Advanced.");
+            theme::note(ui, theme::warn(), "The star is overexposed. Go shorter, or lower the gain. Both work at any time, from the next frame on.");
         } else if n > 1 && matches!(self.picture, Some(Picture::View { .. })) {
             ui.label(RichText::new(format!("The picture is an average of the last {n} frames. Longer exposures smooth out unsteady air.")).size(13.0).color(theme::muted()));
         }
@@ -755,10 +877,13 @@ impl StarUi {
                         ui.label(RichText::new("By hand, steps:").color(theme::muted()));
                         for n in [-500, -100, 100, 500] {
                             if ui.button(format!("{n:+}")).clicked() {
-                                self.flow.run(self.engine.as_mut().unwrap(), &[Job::Step(n)]);
+                                self.flow.by_hand(self.engine.as_mut().unwrap(), Job::Step(n));
                             }
                         }
                     });
+                    if let Some(t) = self.flow.hand_error.clone() {
+                        theme::note(ui, theme::warn(), t);
+                    }
                 }
                 if theme::secondary(ui, "I defocused it, check again") {
                     self.flow.check_ring(self.engine.as_mut().unwrap());
@@ -824,6 +949,7 @@ impl StarUi {
             if self.go(ui, "Done, all loose") {
                 self.locks_loose = true;
             }
+            self.only_measure(ui, "Only measure first, locks stay tight");
             self.secondary_first(ui);
             return;
         }
@@ -842,10 +968,11 @@ impl StarUi {
                 self.take_sides(s);
                 self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
             }
+            self.only_measure(ui, "Only measure, no turns");
             return;
         }
         instruction(ui, "Find out what each screw does");
-        lead(ui, "You turn A, B and C once each, 1/16 turn, and it sees which way the shadow goes. No need to turn them back.");
+        lead(ui, "You turn A, B and C once each, 1/16 turn, and it sees which way the shadow goes. No need to turn them back: next time they are turned the other way.");
         ui.add_space(8.0);
         self.sides(ui, s);
         if self.go(ui, "Start") {
@@ -853,7 +980,61 @@ impl StarUi {
             self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
             return;
         }
+        self.only_measure(ui, "Only measure, no turns");
         self.secondary_first(ui);
+    }
+
+    /// See how it stands before deciding on any turns.
+    fn only_measure(&mut self, ui: &mut egui::Ui, text: &str) {
+        if self.flow.s.step != Step::Learn && self.flow.s.step != Step::Corners {
+            return;
+        }
+        if theme::secondary(ui, text) || self.hook("measure") {
+            self.flow.measure_only(self.engine.as_mut().unwrap());
+        }
+    }
+
+    /// Loosening all screws of a mirror to gain room for a tight one.
+    fn back_out(&mut self, ui: &mut egui::Ui, m: Mirror, done: u32) {
+        let screws = self.flow.layout.mirror(m).screws.len();
+        instruction(ui, "Loosen ALL the large screws by 1/8 turn");
+        ui.label(RichText::new(g::viewpoint(m)).size(15.0).color(theme::highlight()));
+        lead(ui, "Counter-clockwise, one after the other, the same amount each. That gives every screw more room and keeps the mirror's aim about as it is. Stop if a screw comes loose.");
+        self.diagram(ui, m, DiagramStyle::default());
+        if done > 0 {
+            theme::note(ui, theme::good(), format!("More room so far: {} turn on each screw.", g::fraction(done as f32 * flow::ROOM_TURN)));
+            ui.add_space(6.0);
+        }
+        let sim = self.flow.s.camera == SIM_NAME;
+        let more = done < flow::ROOM_MAX;
+        let label = if sim { "Loosen them for me (simulator)" } else if done == 0 { "Done, all by 1/8" } else { "Done, all by another 1/8" };
+        let hit = more && if done == 0 { theme::primary(ui, label) } else { theme::secondary(ui, label) };
+        if hit {
+            if sim {
+                for i in 0..screws {
+                    self.world.lock().unwrap().turn(m, i, screws, -flow::ROOM_TURN);
+                }
+            }
+            self.flow.backed_out();
+            return;
+        }
+        if done == 0 {
+            if theme::link(ui, "Cancel") {
+                self.flow.backing = None;
+            }
+            return;
+        }
+        if self.has(Kind::Focuser) {
+            lead(ui, "The mirror has moved along the tube, so focus is somewhere else now.");
+            ui.add_space(4.0);
+            if theme::primary(ui, "Enough room: find focus again and go on") {
+                self.flow.back_out_done(self.engine.as_mut().unwrap(), true);
+            } else if theme::link(ui, "Go on with the old focus position") {
+                self.flow.back_out_done(self.engine.as_mut().unwrap(), false);
+            }
+        } else if theme::primary(ui, "Enough room: go on") {
+            self.flow.back_out_done(self.engine.as_mut().unwrap(), false);
+        }
     }
 
     /// One side of focus or both: only a question if there is a focuser.
@@ -911,6 +1092,7 @@ impl StarUi {
                 if self.go(ui, "Measure the corners") {
                     self.flow.begin(self.engine.as_mut().unwrap());
                 }
+                self.only_measure(ui, "Only measure, no turns");
                 if theme::link(ui, "Learn these screws again") {
                     self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
                 }
@@ -918,9 +1100,7 @@ impl StarUi {
                 if self.go(ui, "Start") {
                     self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
                 }
-                if theme::secondary(ui, "Only measure, no turns") {
-                    self.flow.begin(self.engine.as_mut().unwrap());
-                }
+                self.only_measure(ui, "Only measure, no turns");
             }
             return;
         }
@@ -956,10 +1136,16 @@ impl StarUi {
                 self.flow.skip_other();
                 return;
             }
+            if !self.flow.can_retry() && theme::primary(ui, "Go on") {
+                self.flow.error = None;
+            }
             if self.has(Kind::Mount) {
                 self.arrows(ui);
             }
             return;
+        }
+        if let Some(n) = self.flow.backing {
+            return self.back_out(ui, m, n);
         }
         if let Some(a) = self.flow.ask.clone() {
             instruction(ui, g::turn_short(&a.label, a.turns));
@@ -984,12 +1170,24 @@ impl StarUi {
                     self.world.lock().unwrap().turn(m, a.screw, self.flow.layout.mirror(m).screws.len(), a.turns);
                 }
                 self.flow.confirm(self.engine.as_mut().unwrap());
-            } else if fine && theme::secondary(ui, "Stop fine-tuning") {
-                self.flow.stop_fine();
+                return;
             }
+            if fine && theme::secondary(ui, "Stop fine-tuning") {
+                self.flow.stop_fine();
+                return;
+            }
+            if theme::secondary(ui, &format!("{} is too tight to turn", a.label)) || (!self.flow.had_tight(m) && self.hook("tight")) {
+                self.flow.too_tight();
+                return;
+            }
+            ui.label(RichText::new("Don't force it. Put it back where it was if you moved it, and the app finds another way.").size(13.5).color(theme::muted()));
+            self.more_room(ui, m);
             return;
         }
         if now.is_none() {
+            if self.go(ui, "Measure") {
+                self.flow.again(self.engine.as_mut().unwrap());
+            }
             return;
         }
         if self.flow.unsure() {
@@ -1005,6 +1203,30 @@ impl StarUi {
         } else {
             theme::note(ui, theme::warn(), "Not inside the target yet.");
         }
+        let known = self.flow.knows(self.flow.recipe.centre, angle);
+        if self.flow.look_only {
+            ui.add_space(8.0);
+            let on = if !corners && self.flow.s.corners.is_none() && !self.flow.s.skipped[1] {
+                (Step::Corners, "Next: corner stars")
+            } else if !corners || self.flow.s.centre.is_some() || self.flow.s.skipped[0] {
+                (Step::Check, "Next: final check")
+            } else {
+                (Step::Learn, "Next: the primary and the centre star")
+            };
+            let adjust = if corners { "Adjust the secondary" } else { "Adjust the primary" };
+            let good = self.flow.passed();
+            let first = self.go(ui, if good { on.1 } else { adjust });
+            let second = theme::secondary(ui, if good { adjust } else { on.1 });
+            if (first && good) || (second && !good) {
+                self.flow.goto(on.0, None);
+            } else if first || second {
+                self.locks_loose = false;
+                self.flow.adjust_now(self.engine.as_mut().unwrap(), angle);
+            } else if theme::link(ui, "Measure again") {
+                self.flow.again(self.engine.as_mut().unwrap());
+            }
+            return;
+        }
         let fine = self.flow.fine();
         if let Some(Some(end)) = fine {
             ui.label(RichText::new(match end {
@@ -1016,7 +1238,7 @@ impl StarUi {
         ui.add_space(8.0);
         let next = if !corners {
             (Step::Lock, "Next: lock the primary")
-        } else if self.flow.s.skipped[0] || self.flow.knows(self.flow.recipe.centre, angle) {
+        } else if self.flow.s.skipped[0] || known {
             (Step::Check, "Next: final check")
         } else {
             (Step::Learn, "Next: the primary and the centre star")
@@ -1041,6 +1263,9 @@ impl StarUi {
             };
             ui.label(RichText::new(t).size(13.5).color(theme::muted()));
         }
+        if !self.flow.passed() {
+            self.more_room(ui, m);
+        }
         ui.horizontal(|ui| {
             if theme::link(ui, "Measure again") {
                 self.flow.again(self.engine.as_mut().unwrap());
@@ -1049,6 +1274,20 @@ impl StarUi {
                 self.flow.relearn(self.engine.as_mut().unwrap(), m, angle);
             }
         });
+    }
+
+    /// Once a screw was too tight: offer to loosen them all.
+    fn more_room(&mut self, ui: &mut egui::Ui, m: Mirror) {
+        if !self.flow.had_tight(m) {
+            return;
+        }
+        if self.flow.can_back_out(m) {
+            if theme::link(ui, "Give all the screws more room…") || self.hook("room") {
+                self.flow.backing = Some(0);
+            }
+        } else {
+            ui.label(RichText::new("Don't loosen all of this mirror's screws at once: the bolt in the centre holds the mirror against them.").size(13.5).color(theme::warn()));
+        }
     }
 
     fn lock(&mut self, ui: &mut egui::Ui) {
@@ -1100,11 +1339,14 @@ impl StarUi {
                         self.flow.goto(Step::Corners, None);
                     }
                 }
-                if self.flow.s.corners.is_some() || self.flow.s.skipped[1] {
-                    // a second pass: the corners were done before
-                    if theme::secondary(ui, "Skip the corners, go to the final check") {
-                        self.flow.goto(Step::Check, None);
+                if theme::secondary(ui, "Skip the corners, go to the final check") {
+                    if self.flow.s.corners.is_none() {
+                        self.flow.s.skipped[1] = true;
                     }
+                    // nothing was turned since this reading, so it stands
+                    let now = self.flow.now;
+                    self.flow.goto(Step::Check, None);
+                    self.flow.now = now;
                 }
             }
         }
@@ -1177,33 +1419,38 @@ impl StarUi {
         ui.add_space(10.0);
         let (centre_ok, corners_ok) = (self.flow.good(0), self.flow.good(1));
         let mut out = Out::Stay;
+        if theme::primary(ui, "Done") || self.hook("done") {
+            return if self.ask_leave() { Out::Leave } else { Out::Stay };
+        }
+        // a screenshot run goes on with the test instead
+        let auto = self.auto_press();
         // whoever skipped something wants the report, not another round
         let skipped = self.flow.no_look || self.flow.s.skipped.contains(&true);
         let mut offered = false;
         if skipped {
             offered = true;
-            if self.go(ui, "Create report") {
+            if theme::secondary(ui, "Create report") || auto {
                 out = self.report(s);
             }
         } else if !centre_ok {
             ui.label(RichText::new("Loosen the three locks first, then:").color(theme::muted()));
-            if self.go(ui, "Back to the centre star") {
+            if theme::secondary(ui, "Back to the centre star") || auto {
                 self.back_to_centre();
                 return Out::Stay;
             }
         } else if !corners_ok && self.flow.s.corners.is_some() {
-            if self.go(ui, "Back to the corner stars") {
+            if theme::secondary(ui, "Back to the corner stars") || auto {
                 self.flow.goto(Step::Corners, None);
                 return Out::Stay;
             }
         } else if self.has(Kind::Focuser) && self.flow.s.other_side.is_none() && !self.flow.s.one_side {
-            if self.go(ui, "Check the other side of focus") {
+            if theme::secondary(ui, "Check the other side of focus") || auto {
                 self.flow.check_other_side(self.engine.as_mut().unwrap());
                 return Out::Stay;
             }
         } else {
             offered = true;
-            if self.go(ui, "Create report") {
+            if theme::secondary(ui, "Create report") || auto {
                 out = self.report(s);
             }
         }
@@ -1220,15 +1467,20 @@ impl StarUi {
         }
         ui.add_space(4.0);
         if self.has(Kind::Focuser) && theme::secondary(ui, "Go back to focus") {
-            self.flow.run(self.engine.as_mut().unwrap(), &[Job::Focus]);
+            self.flow.by_hand(self.engine.as_mut().unwrap(), Job::Focus);
+        }
+        if let Some(t) = self.flow.hand_error.clone() {
+            theme::note(ui, theme::warn(), t);
         }
         if theme::secondary(ui, "Measure again") {
+            self.reported = false;
             self.flow.check_centre(self.engine.as_mut().unwrap());
         }
         out
     }
 
     fn report(&mut self, s: &Settings) -> Out {
+        self.reported = true;
         let f = &self.flow.s;
         let t = (self.flow.stamp)();
         let start = [f.start_centre.map(mag), f.start_corners.map(mag)];
@@ -1267,19 +1519,12 @@ impl StarUi {
         if ui.checkbox(&mut live, "Live picture").changed() {
             e.live.store(live, Ordering::Relaxed);
         }
-        let (cam, focus, one) = {
+        let (cam, one) = {
             let s = e.shown.lock().unwrap();
-            (s.cam.clone(), s.focus, s.live)
+            (s.cam.clone(), s.live)
         };
         if let Some(Ok(c)) = cam {
             ui.label(RichText::new(format!("{}  {} × {}", c.name, c.w, c.h)).small().color(theme::muted()));
-            if let Some((lo, hi, now)) = c.gain {
-                let mut g = now;
-                let r = ui.add_enabled(!busy, egui::Slider::new(&mut g, lo..=hi).text("gain"));
-                if (r.drag_stopped() || (r.changed() && !r.dragged())) && g != now {
-                    self.flow.run(e, &[Job::Gain(g)]);
-                }
-            }
         }
         if let Some(v) = one {
             ui.label(RichText::new(format!("this frame: {:+.1}, {:+.1} %", v.0, v.1)).small());
@@ -1287,21 +1532,9 @@ impl StarUi {
         if let Some(v) = self.flow.s.own {
             ui.label(RichText::new(format!("own offset taken out: {:.1} %", mag(v))).small()).on_hover_text("The part of the shadow's offset that flips from one side of focus to the other. It is not the mirrors' aim.");
         }
-        if e.device(Kind::Focuser).is_some() {
+        if let Some(State::Focuser { pos, max, .. }) = e.state(Kind::Focuser) {
             ui.separator();
-            ui.label("Focuser");
-            if let Some(f) = focus {
-                ui.label(RichText::new(format!("focus is near {f:.0}")).small().color(theme::muted()));
-            }
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for n in [-500, -100, -20, 20, 100, 500] {
-                        if ui.small_button(format!("{n:+}")).clicked() {
-                            self.flow.run(e, &[Job::Step(n)]);
-                        }
-                    }
-                });
-            });
+            focuser_panel(ui, &mut self.flow, e, &mut self.goto, pos, max, busy);
         }
         ui.separator();
         ui.label(format!("Turn log ({})", self.flow.s.log.len()));
@@ -1323,13 +1556,95 @@ impl StarUi {
             for t in self.flow.s.log.iter().rev() {
                 ui.label(RichText::new(t.describe()).small());
                 let v = match (t.before, t.after) {
-                    (Some(b), Some(a)) => format!("{:.1} → {:.1} %", mag(b), mag(a)),
+                    (Some(b), Some(a)) => format!("{:.1} to {:.1} %", mag(b), mag(a)),
                     _ => t.purpose.clone(),
                 };
                 ui.label(RichText::new(v).small().weak());
                 ui.end_row();
             }
         });
+    }
+}
+
+/// Everything about the focuser in one place: where it is, where focus is,
+/// and ways to go there.
+fn focuser_panel(ui: &mut egui::Ui, flow: &mut Flow, e: &mut Engine, typed: &mut String, pos: i32, max: i32, busy: bool) {
+    let focus = e.learned.lock().unwrap().best_focus;
+    ui.label(RichText::new("Focuser").size(16.0).strong());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(pos.to_string()).size(22.0).strong());
+        ui.label(RichText::new(format!("of {max}")).size(15.0).color(theme::muted()));
+    });
+    // the bar: all of the travel, the position and focus
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 40.0), egui::Sense::hover());
+    let p = ui.painter();
+    let bar = Rect::from_min_size(r.min + vec2(0.0, 18.0), vec2(r.width(), 10.0));
+    let x = |v: f32| bar.min.x + bar.width() * (v / max.max(1) as f32).clamp(0.0, 1.0);
+    p.rect_filled(bar, 5.0, theme::raised());
+    p.rect_filled(Rect::from_min_max(bar.min, pos2(x(pos as f32), bar.max.y)), 5.0, theme::accent());
+    p.line_segment([pos2(x(pos as f32), bar.min.y - 3.0), pos2(x(pos as f32), bar.max.y + 3.0)], Stroke::new(3.0, theme::text()));
+    if let Some(f) = focus {
+        let c = theme::highlight();
+        let at = pos2(x(f.pos), bar.min.y - 2.0);
+        p.add(egui::Shape::convex_polygon(vec![at, at + vec2(-5.0, -8.0), at + vec2(5.0, -8.0)], c, Stroke::NONE));
+        p.line_segment([at, pos2(at.x, bar.max.y)], Stroke::new(2.0, c));
+        let (dx, al) = if at.x > r.center().x { (-9.0, Align2::RIGHT_CENTER) } else { (9.0, Align2::LEFT_CENTER) };
+        p.text(at + vec2(dx, -7.0), al, "focus", FontId::proportional(12.0), c);
+    }
+    match focus {
+        Some(f) => {
+            let d = pos as f32 - f.pos;
+            ui.label(format!("Focus: {:.0}, {}", f.pos, if f.by_hand { "set by you" } else { "measured" }));
+            ui.label(RichText::new(format!("The focuser is {:.0} steps {} focus.", d.abs(), if d < 0.0 { "below" } else { "above" })).small().color(theme::muted()));
+        }
+        None => {
+            ui.label("Focus: not known yet");
+            ui.label(RichText::new("Type the position where stars are sharp and press Set as focus. Otherwise the app measures it once, when it needs it.").small().color(theme::muted()));
+        }
+    }
+    ui.add_space(4.0);
+    ui.label("Position:");
+    let want = typed.trim().parse::<i32>().ok().filter(|v| (0..=max).contains(v));
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(typed).desired_width(62.0).hint_text("0"));
+        if ui.add_enabled(!busy && want.is_some(), egui::Button::new("Go to")).clicked() {
+            flow.by_hand(e, Job::MoveTo(want.unwrap()));
+        }
+        if ui.add_enabled(!busy && want.is_some(), egui::Button::new("Set as focus")).clicked() {
+            flow.set_focus(e, want.map(|v| v as f32));
+        }
+    });
+    if want.is_none() && !typed.trim().is_empty() {
+        ui.label(RichText::new(format!("A whole number from 0 to {max}, please.")).small().color(theme::warn()));
+    }
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for n in [-500, -100, -20, 20, 100, 500] {
+                if ui.small_button(format!("{n:+}")).clicked() {
+                    flow.by_hand(e, Job::Step(n));
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(focus.is_some(), egui::Button::new("Go to focus")).clicked() {
+                flow.by_hand(e, Job::Focus);
+            }
+            if ui.button("Use current position as focus").on_hover_text("The star is sharp now: take this position as focus.").clicked() {
+                flow.set_focus(e, Some(pos as f32));
+            }
+            if ui.button("Measure focus").on_hover_text("Works on a defocused star: a few moves towards focus and back.").clicked() {
+                flow.by_hand(e, Job::LearnFocus);
+            }
+            if focus.is_some() && ui.button("Forget").clicked() {
+                flow.set_focus(e, None);
+            }
+        });
+    });
+    if busy {
+        ui.label(RichText::new("Press Stop on the right to move the focuser yourself.").small().color(theme::muted()));
+    }
+    if let Some(t) = flow.hand_error.clone() {
+        theme::note(ui, theme::warn(), t);
     }
 }
 

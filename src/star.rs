@@ -123,6 +123,37 @@ pub struct Blob {
     pub flux: f32,
 }
 
+/// A blob reaches as far as any light above the noise. Around a bright star
+/// that includes the glow and the spikes: a ring of 50 px once passed for one
+/// of 245 px. This finds the star proper, from its bright part alone.
+pub fn tighten(raw: &Raw, b: Blob) -> Blob {
+    let half = b.r * 1.1 + 2.0;
+    let (x0, y0) = ((b.x - half).max(0.0) as usize, (b.y - half).max(0.0) as usize);
+    let (x1, y1) = (((b.x + half).max(0.0) as usize + 1).min(raw.w), ((b.y + half).max(0.0) as usize + 1).min(raw.h));
+    // blocks: a hot pixel must not count as the star
+    let k = ((b.r / 20.0).round() as usize).clamp(1, 12);
+    let (bg, _) = background(&raw.data);
+    let mut cells: Vec<(f32, f32, f32)> = Vec::new();
+    for y in (y0..y1.saturating_sub(k - 1)).step_by(k) {
+        for x in (x0..x1.saturating_sub(k - 1)).step_by(k) {
+            let sum: f32 = (0..k).map(|j| raw.data[(y + j) * raw.w + x..][..k].iter().map(|&v| v as f32).sum::<f32>()).sum();
+            let c = (k as f32 - 1.0) / 2.0;
+            cells.push((x as f32 + c, y as f32 + c, sum / (k * k) as f32 - bg));
+        }
+    }
+    let top = cells.iter().map(|c| c.2).fold(0.0, f32::max);
+    cells.retain(|c| c.2 >= 0.3 * top);
+    if top <= 0.0 || cells.len() < 6 {
+        return b;
+    }
+    let n = cells.len() as f32;
+    let (x, y) = (cells.iter().map(|c| c.0).sum::<f32>() / n, cells.iter().map(|c| c.1).sum::<f32>() / n);
+    let rms = (cells.iter().map(|c| (c.0 - x).powi(2) + (c.1 - y).powi(2)).sum::<f32>() / n).sqrt();
+    // an even ring with a hole of 0.47 has its edge at 1.28 times this
+    let r = 1.28 * rms;
+    if r < 0.75 * b.r { Blob { x, y, r: r.max(1.0), ..b } } else { b }
+}
+
 /// Find stars, sharp or defocused, brightest first. `expect_r` is the radius
 /// (px) a star is likely to have; it sets how coarsely to look.
 pub fn find_stars(raw: &Raw, expect_r: f32, max: usize) -> Vec<Blob> {

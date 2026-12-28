@@ -217,6 +217,7 @@ fn turn_log(pen: &mut Pen, log: &[TurnEntry], passes: &[crate::guided::Pass], ki
                     "snug lock" => "Lock up",
                     "learning" => "Learning the screws",
                     "undo" => "Undone",
+                    "more room" => "All loosened for more room",
                     _ => "Learning the screws (test turns are undone)",
                 }
                 .to_string()

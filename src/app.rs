@@ -1639,8 +1639,8 @@ impl App {
         let mut go = None;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
             let full = ui.available_rect_before_wrap();
-            let w = 860.0f32.min(full.width() - 40.0);
-            let h = 470.0f32.min(full.height() - 20.0);
+            let w = 1100.0f32.min(full.width() - 40.0);
+            let h = 500.0f32.min(full.height() - 20.0);
             let area = Rect::from_center_size(full.center(), Vec2::new(w, h));
             ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
                 ui.horizontal(|ui| {
@@ -1655,12 +1655,13 @@ impl App {
                 ui.add_space(18.0);
                 ui.label(RichText::new("What are you doing today?").size(24.0).strong());
                 ui.add_space(12.0);
-                let cw = (w - 20.0) / 2.0;
+                let cw = (w - 40.0) / 3.0;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 20.0;
                     for (i, (title, text, button)) in [
                         ("Bench collimation", "Indoors, by day. A small camera in the focuser looks at the mirrors, and the app guides you screw by screw.", "Start on the bench"),
                         ("Star test", "Outside, on a clear night, with your imaging camera. The app defocuses a star and guides the last fine turns: the centre first, then the corners.", "Start the star test"),
+                        ("Manual mode", "No steps, no guide. One window with every tool: camera, overlay, circles and measurements. Its toolbar has a button back to here.", "Open manual mode"),
                     ]
                     .into_iter()
                     .enumerate()
@@ -1668,7 +1669,7 @@ impl App {
                         egui::Frame::new().fill(theme::card()).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(22)).show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(cw - 44.0);
-                                ui.set_height(200.0);
+                                ui.set_height(230.0);
                                 ui.label(RichText::new(title).size(22.0).strong());
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(text).size(15.5).color(theme::muted()));
@@ -1690,7 +1691,8 @@ impl App {
         });
         match go {
             Some(0) => self.home = Home::Bench,
-            Some(_) => self.open_star(),
+            Some(1) => self.open_star(),
+            Some(_) => self.s.manual_mode = true,
             None => {}
         }
     }
@@ -1706,7 +1708,8 @@ impl App {
         self.report_window(&ctx);
         crate::help::window(&ctx, &mut self.guided.show_help);
         let help = &mut self.guided.show_help;
-        let out = star.show(ui, &mut self.s, |ui, s, adv, number, title| {
+        let mut start = false;
+        let mut out = star.show(ui, &mut self.s, |ui, s, adv, number, title| {
             ui.horizontal(|ui| {
                 crate::logo::wordmark(ui, 24.0, theme::night());
                 ui.add_space(18.0);
@@ -1725,6 +1728,9 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(RichText::new(format!("Star test: {title}")).color(theme::muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(false, RichText::new("Start").size(14.5)).on_hover_text("Leave the star test: back to the first screen, for the bench or manual mode").clicked() {
+                        start = true;
+                    }
                     if ui.selectable_label(*help, RichText::new("Help").size(14.5)).clicked() {
                         *help = !*help;
                     }
@@ -1737,6 +1743,9 @@ impl App {
                 });
             });
         });
+        if start && star.ask_leave() {
+            out = crate::star_ui::Out::Leave;
+        }
         match out {
             crate::star_ui::Out::Stay => self.star = Some(star),
             crate::star_ui::Out::Leave => {

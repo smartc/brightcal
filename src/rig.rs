@@ -493,7 +493,11 @@ pub struct SimCam(pub Shared, pub bool);
 impl StarCam for SimCam {
     fn info(&self) -> CamInfo {
         let w = self.0.lock().unwrap();
-        CamInfo { name: "Simulator".into(), w: w.w, h: w.h, px_um: 7.52, exp_min: 0.001, exp_max: 60.0, gain: None, color: false, max_adu: 65535 }
+        CamInfo { name: "Simulator".into(), w: w.w, h: w.h, px_um: 7.52, exp_min: 0.001, exp_max: 60.0, gain: Some((0, 300, w.gain)), color: false, max_adu: 65535 }
+    }
+    fn set_gain(&mut self, g: i32) -> Result<(), String> {
+        self.0.lock().unwrap().gain = g.clamp(0, 300);
+        Ok(())
     }
     fn shoot(&mut self, roi: Option<Roi>, bin: usize, exp_s: f64, cancel: &AtomicBool) -> Result<Raw, String> {
         if cancel.load(Ordering::Relaxed) {
