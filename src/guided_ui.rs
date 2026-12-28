@@ -7,6 +7,7 @@ use crate::guided::{self as g, KnobFlag, Session, Settle, Settler, Step, V2};
 use crate::layouts::{self, DiagramStyle, Layout, Mirror};
 use crate::overlay::{Pen, RefMode};
 use crate::theme;
+use crate::widgets::{bullseye_in, instruction, lead, more, Preview};
 use egui::{Color32, RichText};
 use std::time::{Duration, Instant};
 
@@ -172,13 +173,6 @@ pub(crate) struct GuidedUi {
     pub preview: Option<Preview>,
 }
 
-pub(crate) struct Preview {
-    pages: Vec<crate::report::Page>,
-    tex: Vec<egui::TextureHandle>,
-    pdf: Vec<u8>,
-    name: String,
-    pub opened: Instant,
-}
 
 impl GuidedUi {
     pub fn new(s: &crate::settings::Settings) -> Self {
@@ -273,68 +267,13 @@ fn callout(ui: &mut egui::Ui, col: Color32, text: impl Into<String>) {
     theme::note(ui, col, text);
 }
 
-/// The step's one instruction, in large type.
-fn instruction(ui: &mut egui::Ui, text: impl Into<String>) {
-    ui.add_space(2.0);
-    ui.label(RichText::new(text.into()).size(19.0).strong());
-    ui.add_space(4.0);
-}
-
 fn big_button(ui: &mut egui::Ui, text: &str) -> bool {
     theme::primary(ui, text)
 }
 
-/// Lead text under the title.
-fn lead(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(15.5).color(theme::muted()));
-}
-
-/// Help text tucked away.
-fn more(ui: &mut egui::Ui, title: &str, body: &str) {
-    egui::CollapsingHeader::new(RichText::new(title).color(theme::muted()).size(14.0)).id_salt(title).show(ui, |ui| {
-        ui.label(RichText::new(body).size(14.0).color(theme::muted()));
-    });
-}
-
 /// Bullseye + one big number: where a reading is relative to its target.
 fn bullseye(ui: &mut egui::Ui, v: Option<V2>, tol: f32, label: &str) {
-    let h = 150.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    let c = egui::pos2(rect.left() + h / 2.0, rect.center().y);
-    let rr = h / 2.0 - 6.0;
-    let col = match v {
-        Some(v) if mag(v) <= tol => theme::good(),
-        Some(v) if mag(v) <= 3.0 * tol => theme::warn(),
-        Some(_) => theme::bad(),
-        None => theme::muted(),
-    };
-    p.circle_filled(c, rr, theme::raised());
-    for k in [1.0f32, 2.0, 3.0] {
-        p.circle_stroke(c, rr * k / 3.0, egui::Stroke::new(1.0, theme::muted().gamma_multiply(0.5)));
-    }
-    p.circle_filled(c, rr / 3.0, theme::good().gamma_multiply(0.25));
-    p.line_segment([c - egui::vec2(rr, 0.0), c + egui::vec2(rr, 0.0)], egui::Stroke::new(1.0, theme::muted().gamma_multiply(0.4)));
-    p.line_segment([c - egui::vec2(0.0, rr), c + egui::vec2(0.0, rr)], egui::Stroke::new(1.0, theme::muted().gamma_multiply(0.4)));
-    let tx = rect.left() + h + 18.0;
-    match v {
-        Some(v) => {
-            // the inner ring is the tolerance; the edge is 3x it
-            let k = rr / (3.0 * tol.max(0.1));
-            let mut d = egui::vec2(v.0 * k, v.1 * k);
-            if d.length() > rr - 6.0 {
-                d = d.normalized() * (rr - 6.0);
-            }
-            p.circle_filled(c + d, 8.0, col);
-            p.circle_stroke(c + d, 8.0, egui::Stroke::new(2.0, theme::bg()));
-            p.text(egui::pos2(tx, c.y - 34.0), egui::Align2::LEFT_CENTER, format!("{:.1} px", mag(v)), egui::FontId::proportional(36.0), col);
-        }
-        None => {
-            p.text(egui::pos2(tx, c.y - 34.0), egui::Align2::LEFT_CENTER, "--", egui::FontId::proportional(36.0), col);
-        }
-    }
-    p.text(egui::pos2(tx, c.y + 6.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(15.0), theme::text());
-    p.text(egui::pos2(tx, c.y + 28.0), egui::Align2::LEFT_CENTER, format!("target: inside {:.1} px", tol), egui::FontId::proportional(13.5), theme::muted());
+    bullseye_in(ui, v, tol, label, "px");
 }
 
 enum Wait {
@@ -933,13 +872,8 @@ impl App {
 
     /// Show any pages in the report preview (used to check the guide).
     pub(super) fn open_pages(&mut self, ctx: &egui::Context, pages: Vec<crate::report::Page>, images: Vec<crate::report::Img>, name: &str) {
-        let pdf = crate::report::to_pdf(&pages, &images, name);
-        let tex = images
-            .iter()
-            .enumerate()
-            .map(|(i, im)| ctx.load_texture(format!("pages_img{i}"), egui::ColorImage::from_rgb([im.w, im.h], &im.rgb), egui::TextureOptions::LINEAR))
-            .collect();
-        self.guided.preview = Some(Preview { pages, tex, pdf, name: name.into(), opened: Instant::now() });
+        self.guided.preview = Some(Preview::new(ctx, pages, &images, name));
+        self.guided.entered_at = Instant::now();
     }
 
     /// Explanation of the secondary-centring reading (information only).
@@ -973,37 +907,7 @@ impl App {
     /// The report preview window: rendered pages, Save PDF and Cancel.
     pub(super) fn report_window(&mut self, ctx: &egui::Context) {
         let Some(pv) = &self.guided.preview else { return };
-        let mut close = false;
-        let mut save = false;
-        let screen = ctx.content_rect();
-        let h = (screen.height() - 80.0).max(300.0);
-        let w = (h * 0.78).min(screen.width() - 60.0);
-        egui::Window::new(RichText::new("Report preview").strong())
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(egui::vec2(w, h))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("{} page(s)", pv.pages.len())).color(theme::muted()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Save PDF").strong()).fill(theme::accent())).clicked() {
-                            save = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                egui::ScrollArea::vertical().id_salt("report_pages").show(ui, |ui| {
-                    let pw = ui.available_width() - 12.0;
-                    for page in &pv.pages {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(pw, pw * crate::report::PAGE_H / crate::report::PAGE_W), egui::Sense::hover());
-                        crate::report::paint_page(ui.painter(), r, page, &pv.tex);
-                        ui.add_space(10.0);
-                    }
-                });
-            });
+        let (mut save, mut close) = pv.window(ctx);
         // screenshot runs save without a dialog once the preview has been seen
         let auto_out = std::env::var("BRIGHTCAL_REPORT_OUT").ok().filter(|_| self.guided.autopilot && !self.guided.hold);
         if auto_out.is_some() && pv.opened.elapsed() > Duration::from_secs(2) {
@@ -1136,7 +1040,7 @@ impl App {
     // ---------------------------------------------------------------------
     fn step_welcome(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        crate::logo::wordmark(ui, 56.0, theme::night());
+        crate::logo::wordmark(ui, 56.0);
         ui.add_space(8.0);
         lead(ui, "Calibrate the app to your telescope, then collimate it one small turn at a time. The app says which screw, which way and how far. About 30-60 minutes the first time.");
         ui.add_space(6.0);
@@ -2711,8 +2615,9 @@ impl App {
         for t in if self.rc() { rc_steps } else { newt_steps } {
             ui.label(format!("•  {t}"));
         }
-        if self.rc() {
-            ui.label(RichText::new("A guided star test is planned for a future version.").small().color(theme::muted()));
+        if self.rc() && theme::secondary(ui, "Do the guided star test") {
+            self.open_star();
+            return;
         }
         if let Some(v) = &self.guided.session.verified {
             ui.label(RichText::new(format!("Final check: {v}")).small());

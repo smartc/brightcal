@@ -181,20 +181,99 @@ impl Pen {
     }
 }
 
+/// Logo, wordmark ("CAL" in the accent colour) and date.
+fn header(pen: &mut Pen, when: &str, what: &str) {
+    pen.page().ops.extend(crate::logo::pdf_ops(MARGIN, MARGIN - 1.0, 19.0));
+    pen.text(MARGIN + 24.0, MARGIN + 8.0, 20.0, true, INK, "Bright");
+    pen.text(MARGIN + 24.0 + text_w_bold("Bright", 20.0), MARGIN + 8.0, 20.0, true, ACCENT, "CAL");
+    pen.text(MARGIN + 24.0, MARGIN + 15.0, 11.0, false, MUTED, what);
+    let w = text_w(when, 10.0);
+    pen.text(PAGE_W - MARGIN - w, MARGIN + 8.0, 10.0, false, MUTED, when);
+    pen.y = MARGIN + 24.0;
+    pen.rule(pen.y);
+}
+
+fn turn_log(pen: &mut Pen, log: &[TurnEntry], passes: &[crate::guided::Pass], kind: crate::guided::ScopeKind, unit: &str) {
+    pen.heading("Turn log");
+    if log.is_empty() {
+        pen.kv("", "No turns were logged.");
+    } else {
+        let c = [MARGIN, MARGIN + 10.0, MARGIN + 26.0, MARGIN + 46.0, MARGIN + 92.0, MARGIN + 128.0, MARGIN + 153.0];
+        let head = |pen: &mut Pen| {
+            for (i, h) in ["#", "Time", "Screw", "Turn", "Why", "Moved", "Expected"].iter().enumerate() {
+                pen.text(c[i], pen.y, 8.5, true, MUTED, h);
+            }
+            pen.y += 5.0;
+        };
+        head(pen);
+        let mut section = String::new();
+        for (n, e) in log.iter().enumerate() {
+            // a line above each group: the test turns, each pass, the locks
+            let s = if e.pass > 0 && e.pass <= passes.len() {
+                crate::guided::pass_title(kind, passes, log, e.pass)
+            } else {
+                match e.purpose.as_str() {
+                    "collimation" => "Adjustments",
+                    "snug lock" => "Lock up",
+                    "learning" => "Learning the screws",
+                    "undo" => "Undone",
+                    "more room" => "All loosened for more room",
+                    _ => "Learning the screws (test turns are undone)",
+                }
+                .to_string()
+            };
+            if s != section {
+                if pen.y + 11.0 > PAGE_H - MARGIN {
+                    pen.new_page("BrightCAL collimation report (continued)");
+                    head(pen);
+                }
+                pen.y += 1.0;
+                pen.text(MARGIN, pen.y, 8.5, true, ACCENT, &s);
+                pen.y += 4.6;
+                section = s;
+            }
+            if pen.y + 5.0 > PAGE_H - MARGIN {
+                pen.new_page("BrightCAL collimation report (continued)");
+                head(pen);
+            }
+            let time = e.when.get(9..13).map(|t| format!("{}:{}", &t[0..2], &t[2..4])).unwrap_or_default();
+            let turn = if e.turns == 0.0 {
+                "snugged".to_string()
+            } else {
+                format!("{} {}", crate::guided::fraction(e.turns), if e.turns > 0.0 { "cw" } else { "ccw" })
+            };
+            let moved = match (e.before, e.after) {
+                (Some(b), Some(a)) => format!("{:.1} {unit}", mag((a.0 - b.0, a.1 - b.1))),
+                _ => "-".into(),
+            };
+            let exp = e.expected.map(|x| format!("{x:.1} {unit}")).unwrap_or_else(|| "-".into());
+            let screw = format!("{} {}", if e.mirror == crate::layouts::Mirror::Primary { "P" } else { "S" }, e.screw);
+            for (i, t) in [format!("{}", n + 1), time, screw, turn, e.purpose.clone(), moved, exp].iter().enumerate() {
+                pen.text(c[i], pen.y, 8.5, false, INK, t);
+            }
+            pen.y += 4.6;
+        }
+        pen.y += 2.0;
+        pen.text(MARGIN, pen.y, 8.0, false, MUTED, "P = primary (clockwise seen from the back), S = secondary (clockwise seen from the front).");
+    }
+}
+
+fn finish(pen: &mut Pen) {
+    // page numbers
+    let n = pen.pages.len();
+    for (i, p) in pen.pages.iter_mut().enumerate() {
+        let t = format!("Page {} of {}", i + 1, n);
+        let w = text_w(&t, 8.0);
+        p.ops.push(Op::Text { x: PAGE_W - MARGIN - w, y: PAGE_H - 8.0, size: 8.0, bold: false, rgb: MUTED, text: t });
+    }
+}
+
 /// Lay the report out into pages. Images are referenced by index:
 /// 0 = before, 1 = after (when present).
 pub fn layout(d: &ReportData) -> (Vec<Page>, Vec<Img>) {
     let mut images = Vec::new();
     let mut pen = Pen { pages: vec![Page::default()], y: MARGIN };
-    // header: logo, wordmark ("CAL" in the accent colour), date
-    pen.page().ops.extend(crate::logo::pdf_ops(MARGIN, MARGIN - 1.0, 19.0));
-    pen.text(MARGIN + 24.0, MARGIN + 8.0, 20.0, true, INK, "Bright");
-    pen.text(MARGIN + 24.0 + text_w_bold("Bright", 20.0), MARGIN + 8.0, 20.0, true, ACCENT, "CAL");
-    pen.text(MARGIN + 24.0, MARGIN + 15.0, 11.0, false, MUTED, "Collimation report");
-    let w = text_w(&d.when, 10.0);
-    pen.text(PAGE_W - MARGIN - w, MARGIN + 8.0, 10.0, false, MUTED, &d.when);
-    pen.y = MARGIN + 24.0;
-    pen.rule(pen.y);
+    header(&mut pen, &d.when, "Collimation report");
 
     pen.heading("Telescope and camera");
     let f = d.scope.focal_ratio();
@@ -319,74 +398,123 @@ pub fn layout(d: &ReportData) -> (Vec<Page>, Vec<Img>) {
         pen.y += box_h + 9.0;
     }
 
-    // turn log
-    pen.heading("Turn log");
-    if d.log.is_empty() {
-        pen.kv("", "No turns were logged.");
-    } else {
-        let c = [MARGIN, MARGIN + 10.0, MARGIN + 26.0, MARGIN + 46.0, MARGIN + 92.0, MARGIN + 128.0, MARGIN + 153.0];
-        let head = |pen: &mut Pen| {
-            for (i, h) in ["#", "Time", "Screw", "Turn", "Why", "Moved", "Expected"].iter().enumerate() {
-                pen.text(c[i], pen.y, 8.5, true, MUTED, h);
-            }
-            pen.y += 5.0;
-        };
-        head(&mut pen);
-        let mut section = String::new();
-        for (n, e) in d.log.iter().enumerate() {
-            // a line above each group: the test turns, each pass, the locks
-            let s = if e.pass > 0 && e.pass <= d.passes.len() {
-                crate::guided::pass_title(d.scope.kind, &d.passes, &d.log, e.pass)
-            } else {
-                match e.purpose.as_str() {
-                    "collimation" => "Adjustments",
-                    "snug lock" => "Lock up",
-                    _ => "Learning the screws (test turns are undone)",
-                }
-                .to_string()
-            };
-            if s != section {
-                if pen.y + 11.0 > PAGE_H - MARGIN {
-                    pen.new_page("BrightCAL collimation report (continued)");
-                    head(&mut pen);
-                }
-                pen.y += 1.0;
-                pen.text(MARGIN, pen.y, 8.5, true, ACCENT, &s);
-                pen.y += 4.6;
-                section = s;
-            }
-            if pen.y + 5.0 > PAGE_H - MARGIN {
-                pen.new_page("BrightCAL collimation report (continued)");
-                head(&mut pen);
-            }
-            let time = e.when.get(9..13).map(|t| format!("{}:{}", &t[0..2], &t[2..4])).unwrap_or_default();
-            let turn = if e.turns == 0.0 {
-                "snugged".to_string()
-            } else {
-                format!("{} {}", crate::guided::fraction(e.turns), if e.turns > 0.0 { "cw" } else { "ccw" })
-            };
-            let moved = match (e.before, e.after) {
-                (Some(b), Some(a)) => format!("{:.1} px", mag((a.0 - b.0, a.1 - b.1))),
-                _ => "-".into(),
-            };
-            let exp = e.expected.map(|x| format!("{x:.1} px")).unwrap_or_else(|| "-".into());
-            let screw = format!("{} {}", if e.mirror == crate::layouts::Mirror::Primary { "P" } else { "S" }, e.screw);
-            for (i, t) in [format!("{}", n + 1), time, screw, turn, e.purpose.clone(), moved, exp].iter().enumerate() {
-                pen.text(c[i], pen.y, 8.5, false, INK, t);
-            }
-            pen.y += 4.6;
-        }
-        pen.y += 2.0;
-        pen.text(MARGIN, pen.y, 8.0, false, MUTED, "P = primary (clockwise seen from the back), S = secondary (clockwise seen from the front).");
-    }
-    // page numbers
-    let n = pen.pages.len();
-    for (i, p) in pen.pages.iter_mut().enumerate() {
-        let t = format!("Page {} of {}", i + 1, n);
-        let w = text_w(&t, 8.0);
-        p.ops.push(Op::Text { x: PAGE_W - MARGIN - w, y: PAGE_H - 8.0, size: 8.0, bold: false, rgb: MUTED, text: t });
-    }
+    turn_log(&mut pen, &d.log, &d.passes, d.scope.kind, "px");
+    finish(&mut pen);
     (pen.pages, images)
+}
+
+/// The star test's report.
+#[derive(Clone, Debug, Default)]
+pub struct StarReport {
+    pub when: String,
+    pub scope: ScopeInfo,
+    pub layout: String,
+    pub camera: String,
+    pub star: String,
+    pub filter: String,
+    /// What, start, final, limit (percent).
+    pub rows: Vec<(String, Option<f32>, Option<f32>, f32)>,
+    /// Shadow offset that is the telescope's own (percent).
+    pub own: Option<f32>,
+    /// Reading on the other side of focus (percent).
+    pub other_side: Option<f32>,
+    /// The other side of focus could not be looked at.
+    pub one_side: bool,
+    pub corner_stars: usize,
+    /// Per row: a screw was turned after the reading; the step was skipped.
+    pub old: [bool; 2],
+    pub skipped: [bool; 2],
+    pub log: Vec<TurnEntry>,
+    pub passes: Vec<crate::guided::Pass>,
+    /// Centre star before and after, corners before and after.
+    pub pictures: [Option<Img>; 4],
+}
+
+pub fn star_layout(d: &StarReport) -> (Vec<Page>, Vec<Img>) {
+    let mut images = Vec::new();
+    let mut p = Pen { pages: vec![Page::default()], y: MARGIN };
+    let pen = &mut p;
+    header(pen, &d.when, "Star test report");
+    pen.heading("Telescope and camera");
+    pen.kv("Telescope", &format!("{}, {:.0} mm aperture, {:.0} mm focal length, f/{:.1}", d.scope.kind.short(), d.scope.aperture_mm, d.scope.focal_mm, d.scope.focal_ratio()));
+    pen.kv("Mirror screws", &d.layout);
+    pen.kv("Camera", if d.camera.is_empty() { "-" } else { &d.camera });
+    pen.kv("Star, filter", &format!("{}, {}", if d.star.is_empty() { "-" } else { &d.star }, if d.filter.is_empty() { "no filter" } else { &d.filter }));
+    pen.kv("Limits", "provisional working values, in percent of the defocused star's radius");
+
+    pen.heading("Results");
+    let cols = [MARGIN, MARGIN + 62.0, MARGIN + 92.0, MARGIN + 122.0, MARGIN + 150.0];
+    for (i, h) in ["Reading", "Start", "Final", "Limit", "Result"].iter().enumerate() {
+        pen.text(cols[i], pen.y, 9.0, true, MUTED, h);
+    }
+    pen.y += 6.0;
+    for (i, (name, start, fin, tol)) in d.rows.iter().enumerate() {
+        let f = |v: &Option<f32>| v.map(|v| format!("{v:.1} %")).unwrap_or_else(|| "-".into());
+        pen.text(cols[0], pen.y, 10.0, false, INK, name);
+        pen.text(cols[1], pen.y, 10.0, false, INK, &f(start));
+        pen.text(cols[2], pen.y, 10.0, true, INK, &f(fin));
+        pen.text(cols[3], pen.y, 10.0, false, MUTED, &format!("{tol:.1} %"));
+        let (t, c) = match fin {
+            Some(_) if d.old[i] => ("not re-measured", MUTED),
+            Some(v) if v <= tol => ("PASS", GOOD),
+            Some(_) => ("FAIL", BAD),
+            None => ("not measured", MUTED),
+        };
+        pen.text(cols[4], pen.y, 10.0, true, c, t);
+        pen.y += 6.0;
+    }
+    if (0..2).any(|i| d.old[i] && d.rows[i].2.is_some()) {
+        pen.kv("Not re-measured", "a screw was turned or tightened after this reading, so it may no longer hold");
+    }
+    let left: Vec<&str> = (0..2).filter(|i| d.skipped[*i]).map(|i| d.rows[i].0.as_str()).collect();
+    if !left.is_empty() {
+        pen.kv("Skipped by choice", &left.join(", "));
+    }
+    if let Some(v) = d.other_side {
+        pen.kv("Other side of focus", &format!("{v:.1} %"));
+    }
+    if d.one_side {
+        pen.kv("One side of focus", "the other side was not measured, so the telescope's own offset may be in the readings");
+    }
+    if let Some(v) = d.own {
+        pen.kv("Taken out", &format!("{v:.1} %: the shadow's own offset, which flips from one side of focus to the other"));
+    }
+    if d.corner_stars > 0 {
+        pen.kv("Corner reading from", &format!("{} stars", d.corner_stars));
+    }
+
+    if d.pictures.iter().any(|i| i.is_some()) {
+        pen.heading("Before and after");
+        let (bw, bh) = (85.0, 64.0);
+        for row in 0..2 {
+            if d.pictures[row * 2].is_none() && d.pictures[row * 2 + 1].is_none() {
+                continue;
+            }
+            pen.need(bh + 9.0, "BrightCAL star test report (continued)");
+            for k in 0..2 {
+                let x = MARGIN + k as f32 * (bw + 8.0);
+                let y = pen.y;
+                match &d.pictures[row * 2 + k] {
+                    Some(im) => {
+                        let s = (bw / im.w as f32).min(bh / im.h as f32);
+                        let (w, h) = (im.w as f32 * s, im.h as f32 * s);
+                        images.push(im.clone());
+                        pen.page().ops.push(Op::Image { x: x + (bw - w) / 2.0, y: y + (bh - h) / 2.0, w, h, idx: images.len() - 1 });
+                    }
+                    None => {
+                        pen.page().ops.push(Op::Rect { x, y, w: bw, h: bh, rgb: [240, 242, 246] });
+                        pen.text(x + 4.0, y + bh / 2.0, 9.0, false, MUTED, "not captured");
+                    }
+                }
+                let cap = ["Centre star, at the start", "Centre star, at the end", "Stars across the frame, at the start", "Stars across the frame, at the end"][row * 2 + k];
+                pen.text(x, y + bh + 4.5, 9.0, false, MUTED, cap);
+            }
+            pen.y += bh + 10.0;
+        }
+    }
+    turn_log(pen, &d.log, &d.passes, d.scope.kind, "%");
+    finish(pen);
+    (p.pages, images)
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +716,35 @@ pub fn paint_page(p: &egui::Painter, rect: egui::Rect, page: &Page, tex: &[egui:
 mod tests {
     use super::*;
     use crate::layouts::Mirror;
+
+    #[test]
+    fn a_star_report_is_honest_about_skipped_steps() {
+        let mut d = StarReport {
+            when: "2026-12-27 18:00 UTC".into(),
+            scope: ScopeInfo::newtonian(1600.0, 203.0, true),
+            layout: "3 + 3".into(),
+            camera: "Simulator".into(),
+            star: "Capella".into(),
+            filter: "R".into(),
+            rows: vec![("Centre star".into(), Some(9.0), Some(2.0), 3.0), ("Corners".into(), None, None, 5.0)],
+            own: None,
+            other_side: None,
+            one_side: true,
+            corner_stars: 0,
+            old: [true, false],
+            skipped: [false, true],
+            log: Vec::new(),
+            passes: Vec::new(),
+            pictures: Default::default(),
+        };
+        let words = |d: &StarReport| -> Vec<String> { star_layout(d).0.iter().flat_map(|p| p.ops.iter()).filter_map(|o| if let Op::Text { text, .. } = o { Some(text.clone()) } else { None }).collect() };
+        let w = words(&d);
+        assert!(!w.contains(&"PASS".to_string()) && w.contains(&"not re-measured".to_string()));
+        assert!(w.contains(&"not measured".to_string()) && w.contains(&"Skipped by choice".to_string()));
+        (d.old, d.skipped) = ([false; 2], [false; 2]);
+        let w = words(&d);
+        assert!(w.contains(&"PASS".to_string()) && !w.contains(&"Skipped by choice".to_string()));
+    }
 
     fn sample(n_log: usize) -> ReportData {
         let img = Img { w: 40, h: 30, rgb: (0..40 * 30 * 3).map(|i| (i % 251) as u8).collect() };

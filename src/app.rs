@@ -2,6 +2,7 @@
 
 use crate::camera::{self, BackendKind, CameraInfo};
 use crate::detect::{self, Circle, DetectResult, DetectWorker, Job};
+use crate::log::timestamp;
 use crate::imgproc::{ProcSettings, Processed, Processor};
 use crate::overlay::{self, ImagePen, OverlaySettings, OverlayState, RefMode, ScreenPen};
 use crate::raster::RgbImage;
@@ -10,10 +11,10 @@ use crate::source::{self, Capture, ControlSpec, ImageSource};
 use crate::twopos;
 use egui::{Color32, PointerButton, Pos2, Rect, RichText, Sense, Vec2};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 #[path = "guided_ui.rs"]
-mod guided_ui;
+pub(crate) mod guided_ui;
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum SourceChoice {
@@ -75,7 +76,18 @@ struct View {
     auto_left: u8,
 }
 
+/// What Guided Mode is showing.
+#[derive(Clone, Copy, PartialEq)]
+enum Home {
+    /// The start screen: which kind of collimation?
+    Start,
+    Bench,
+    Star,
+}
+
 pub struct App {
+    home: Home,
+    star: Option<crate::star_ui::StarUi>,
     s: Settings,
     saved_json: String,
     last_save: Instant,
@@ -110,8 +122,7 @@ pub struct App {
     det_new: bool,
     guided: guided_ui::GuidedUi,
     advanced_open: bool,
-    /// Night mode the theme was last built for.
-    theme_night: Option<bool>,
+    themed: bool,
     /// Steps already captured by BRIGHTCAL_SHOT_STEPS.
     shots_done: Vec<String>,
 }
@@ -122,6 +133,8 @@ impl App {
         let guided = guided_ui::GuidedUi::new(&s);
         let saved_json = serde_json::to_string(&s).unwrap_or_default();
         let mut app = App {
+            home: Home::Start,
+            star: None,
             s,
             saved_json,
             last_save: Instant::now(),
@@ -153,7 +166,7 @@ impl App {
             det_new: false,
             guided,
             advanced_open: false,
-            theme_night: None,
+            themed: false,
             shots_done: Vec::new(),
         };
         app.refresh_cameras();
@@ -178,7 +191,15 @@ impl App {
                 }
             }
         }
-        app.connect(&cc.egui_ctx);
+        // screenshot runs go straight to what they picture
+        if app.shot.is_some() && std::env::var("BRIGHTCAL_SHOW_START").is_err() {
+            app.home = Home::Bench;
+        }
+        if app.shot.is_some() && (std::env::var("BRIGHTCAL_STAR_AUTO").is_ok() || std::env::var("BRIGHTCAL_SHOW_STAR").is_ok()) {
+            app.open_star();
+        } else {
+            app.connect(&cc.egui_ctx);
+        }
         // BRIGHTCAL_PREVIEW_GUIDE=docs/guide: show the guide's pages in the preview
         if let Ok(dir) = std::env::var("BRIGHTCAL_PREVIEW_GUIDE") {
             let dir = std::path::PathBuf::from(dir);
@@ -1313,7 +1334,10 @@ impl App {
         // screenshot per listed step (<path stem>_<Step>.png), then quit.
         if let Ok(list) = std::env::var("BRIGHTCAL_SHOT_STEPS") {
             let want: Vec<String> = list.split(',').map(|s| s.trim().to_string()).collect();
-            let step = self.guided.shot_label();
+            let (step, since) = match &self.star {
+                Some(st) if self.guided.preview.is_none() => (st.label(), st.entered_at),
+                _ => (self.guided.shot_label(), self.guided.entered_at),
+            };
             let dwell = std::env::var("BRIGHTCAL_SHOT_DWELL").ok().and_then(|v| v.parse().ok()).unwrap_or(4.0f32);
             // the final check needs a few seconds of steady readings first
             let dwell = if step == "Verify" { dwell.max(12.0) } else { dwell };
@@ -1322,7 +1346,10 @@ impl App {
             let target = dir.join(format!("{stem}_{step}.png"));
             let pending = want.contains(&step) && !self.shots_done.contains(&step);
             self.guided.hold = pending;
-            if pending && self.guided.entered_at.elapsed().as_secs_f32() > dwell {
+            if let Some(st) = &mut self.star {
+                st.hold = pending;
+            }
+            if pending && since.elapsed().as_secs_f32() > dwell {
                 self.shots_done.push(step);
                 ctx.request_screenshot(move |img| {
                     let [w, h] = img.resolution();
@@ -1421,36 +1448,23 @@ fn control_widget(ui: &mut egui::Ui, sp: &ControlSpec) -> Option<(String, f64, b
     }
 }
 
-fn timestamp() -> String {
-    let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-    let days = secs.div_euclid(86400);
-    let tod = secs.rem_euclid(86400);
-    // civil-from-days (Howard Hinnant)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}_{:02}{:02}{:02}Z", tod / 3600, tod / 60 % 60, tod % 60)
-}
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.theme_night != Some(self.s.night_mode) {
-            crate::theme::apply(&ctx, self.s.night_mode);
-            self.theme_night = Some(self.s.night_mode);
+        if !self.themed {
+            crate::theme::apply(&ctx);
+            self.themed = true;
         }
         self.pump(&ctx);
         self.guided_tick();
         self.keyboard(&ctx);
         if !self.s.manual_mode {
-            self.guided_home(ui);
+            match self.home {
+                Home::Start => self.start_screen(ui),
+                Home::Bench => self.guided_home(ui),
+                Home::Star => self.star_home(ui),
+            }
         } else {
             self.manual_layout(ui);
         }
@@ -1594,12 +1608,114 @@ impl App {
     }
 
     /// Guided Mode home: slim top bar, big live view, one step card.
+    /// Switch to the star test. It uses the camera itself, so the bench
+    /// view lets go of it.
+    fn open_star(&mut self) {
+        self.capture = None;
+        self.star = Some(crate::star_ui::StarUi::new(&self.s, timestamp));
+        self.home = Home::Star;
+    }
+
+    /// The first screen: bench collimation or star test.
+    fn start_screen(&mut self, ui: &mut egui::Ui) {
+        use crate::theme;
+        let mut go = None;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
+            let full = ui.available_rect_before_wrap();
+            let w = 1100.0f32.min(full.width() - 40.0);
+            let h = 500.0f32.min(full.height() - 20.0);
+            let area = Rect::from_center_size(full.center(), Vec2::new(w, h));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                crate::logo::wordmark(ui, 48.0);
+                ui.add_space(18.0);
+                ui.label(RichText::new("What are you doing today?").size(24.0).strong());
+                ui.add_space(12.0);
+                let cw = (w - 40.0) / 3.0;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    for (i, (title, text, button)) in [
+                        ("Bench collimation", "Indoors, by day. A small camera in the focuser looks at the mirrors, and the app guides you screw by screw.", "Start on the bench"),
+                        ("Star test", "Outside, on a clear night, with your imaging camera. The app defocuses a star and guides the last fine turns: the centre first, then the corners.", "Start the star test"),
+                        ("Manual mode", "No steps, no guide. One window with every tool: camera, overlay, circles and measurements. Its toolbar has a button back to here.", "Open manual mode"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        egui::Frame::new().fill(theme::card()).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(22)).show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(cw - 44.0);
+                                ui.set_height(230.0);
+                                ui.label(RichText::new(title).size(22.0).strong());
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(text).size(15.5).color(theme::muted()));
+                                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                                    if theme::primary(ui, button) {
+                                        go = Some(i);
+                                    }
+                                    if i == 1 && !self.s.guided_scope.rc() {
+                                        ui.label(RichText::new("Made for Ritchey-Chretien telescopes so far.").color(theme::warn()));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+                ui.add_space(12.0);
+                ui.label(RichText::new("New telescope, or the mirrors were out? Do the bench first, then finish on a star.").color(theme::muted()));
+            });
+        });
+        match go {
+            Some(0) => self.home = Home::Bench,
+            Some(1) => self.open_star(),
+            Some(_) => self.s.manual_mode = true,
+            None => {}
+        }
+    }
+
+    fn star_home(&mut self, ui: &mut egui::Ui) {
+        let Some(mut star) = self.star.take() else {
+            self.home = Home::Start;
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        self.report_window(&ctx);
+        crate::help::window(&ctx, &mut self.guided.show_help);
+        let help = &mut self.guided.show_help;
+        let mut start = false;
+        let mut out = star.show(ui, &mut self.s, |ui, _, adv, number, title| {
+            crate::star_ui::bar(ui, number, title, |ui| {
+                if ui.selectable_label(false, RichText::new("Start").size(14.5)).on_hover_text("Leave the star test: back to the first screen, for the bench or manual mode").clicked() {
+                    start = true;
+                }
+                if ui.selectable_label(*help, RichText::new("Help").size(14.5)).clicked() {
+                    *help = !*help;
+                }
+                crate::star_ui::advanced(ui, adv);
+            });
+        });
+        if start && star.ask_leave() {
+            out = crate::star_ui::Out::Leave;
+        }
+        match out {
+            crate::star_ui::Out::Stay => self.star = Some(star),
+            crate::star_ui::Out::Leave => {
+                drop(star); // lets go of the camera and the devices
+                self.home = Home::Start;
+                self.connect(&ctx);
+            }
+            crate::star_ui::Out::Report(p, i) => {
+                self.star = Some(star);
+                self.open_pages(&ctx, p, i, &format!("BrightCAL_star_test_{}.pdf", timestamp()));
+            }
+        }
+    }
+
     fn guided_home(&mut self, ui: &mut egui::Ui) {
         use crate::theme;
         let top = egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(16, 10));
         egui::Panel::top("g_top").frame(top).show(ui, |ui| {
             ui.horizontal(|ui| {
-                crate::logo::wordmark(ui, 24.0, theme::night());
+                crate::logo::wordmark(ui, 24.0);
                 ui.add_space(18.0);
                 // step progress: one segment per step, a gap between calibration and collimation
                 let steps = crate::guided::Step::ALL;
@@ -1631,15 +1747,14 @@ impl App {
                 ui.label(RichText::new(self.guided.session.step.title()).color(theme::muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let adv = self.advanced_open;
+                    if ui.selectable_label(false, RichText::new("Start").size(14.5)).on_hover_text("Choose bench collimation or star test").clicked() {
+                        self.home = Home::Start;
+                    }
                     if ui.selectable_label(self.guided.show_help, RichText::new("Help").size(14.5)).on_hover_text("Articles and manuals on collimation and drivers").clicked() {
                         self.guided.show_help = !self.guided.show_help;
                     }
                     if ui.selectable_label(adv, RichText::new("Advanced").size(14.5)).clicked() {
                         self.advanced_open = !adv;
-                    }
-                    let night = self.s.night_mode;
-                    if ui.selectable_label(night, RichText::new("Night").size(14.5)).on_hover_text("Red display that keeps your night vision").clicked() {
-                        self.s.night_mode = !night;
                     }
                     ui.add_space(8.0);
                     let (txt, col) = match &self.capture {

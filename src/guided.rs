@@ -1075,6 +1075,22 @@ pub fn next_move(map: &[Option<V2>], err: V2, max_turn: f32, tol: f32, asked: bo
     plan
 }
 
+/// As `next_move`, when some screws can't go every way: `ok` says whether a
+/// turn is possible. None if no possible turn helps.
+pub fn next_move_within(map: &[Option<V2>], err: V2, max_turn: f32, ok: impl Fn(usize, f32) -> bool) -> Option<Plan> {
+    let mut best: Option<(f32, Move, V2)> = None;
+    for (screw, v) in map.iter().enumerate().filter_map(|(i, v)| v.filter(|v| len(*v) > 1e-3).map(|v| (i, v))) {
+        let touch = (-dot(err, v) / dot(v, v)).clamp(-TOUCH_MAX, TOUCH_MAX);
+        for turns in allowed_turns(true).iter().filter(|t| **t <= max_turn).flat_map(|t| [*t, -*t]).chain([touch]) {
+            let to = add(err, scale(v, turns));
+            if turns != 0.0 && ok(screw, turns) && len(to) < len(err) - 0.05 && best.as_ref().map(|b| len(to) < b.0).unwrap_or(true) {
+                best = Some((len(to), Move { screw, turns }, to));
+            }
+        }
+    }
+    best.map(|(_, m, predicted)| Plan { moves: vec![m], predicted, partial: false })
+}
+
 /// As `check_prediction`, for a touch: how far it went is up to the hand, so
 /// only a clear move the wrong way is worth a warning.
 pub fn check_touch(predicted_change: V2, observed_change: V2) -> Option<String> {

@@ -5,6 +5,7 @@ mod ascom;
 mod camera;
 mod guide;
 mod help;
+mod host;
 mod guided;
 mod guided_selftest;
 mod layouts;
@@ -15,14 +16,21 @@ mod logo;
 mod overlay;
 mod raster;
 mod report;
+mod rig;
 mod settings;
 mod sim;
 mod sim_real;
 mod source;
+mod star;
+mod star_engine;
+mod star_flow;
+mod star_sim;
+mod star_ui;
 mod theme;
 mod twopos;
 #[cfg(all(windows, feature = "uvc"))]
 mod uvc;
+mod widgets;
 
 fn main() -> eframe::Result {
     let migrated = settings::migrate_from_ocal();
@@ -75,6 +83,16 @@ fn main() -> eframe::Result {
         let seed = args.iter().position(|a| a == "--seed").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(42u64);
         let rc = !args.iter().any(|a| a == "--newtonian");
         let ok = guided_selftest::run(report.as_deref(), realistic.then_some(seed), rc);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(i) = args.iter().position(|a| a == "--selftest-star") {
+        let seed = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(11);
+        let r = star_flow::selftest(seed, args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(0.0), args.iter().any(|a| a == "--secondary-first"), !args.iter().any(|a| a == "--one-side"), args.iter().any(|a| a == "--fine"), &mut |s| println!("{s}"));
+        println!("{}", match &r { Ok(()) => "PASS".into(), Err(e) => format!("FAIL: {e}") });
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
+    if let Some(i) = args.iter().position(|a| a == "--probe-focuser") {
+        let ok = probe_focuser(args.get(i + 1).map(String::as_str).unwrap_or(""), args.get(i + 2).and_then(|v| v.parse().ok()));
         std::process::exit(if ok { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--selftest2pos") {
@@ -139,6 +157,77 @@ fn selftest() {
     println!("spot: {:?}", spot.first());
     println!("expected: tube (665,462) r441.6 | sec (676.5,456.2) r297.6 | primary (657.6,469.3) r240 | shadow (668.4,486.1) r96 | cam (679.2,502.9) r43/31 | donut (657.6,469.3) r13.4");
     settings::write_png(std::path::Path::new("selftest.png"), out.w, out.h, &out.rgb).unwrap();
+}
+
+/// `--probe-focuser <ASCOM id> [steps]`: drive a real focuser the way the star
+/// test does (with the simulated camera). Without steps it only reads. With
+/// steps: that far and back, then a move past each end of travel, which must
+/// be refused without any movement.
+fn probe_focuser(id: &str, steps: Option<i32>) -> bool {
+    use rig::{Kind, State, SIM};
+    use star_engine::{Engine, Job, Learned};
+    use std::time::{Duration, Instant};
+    let world = std::sync::Arc::new(std::sync::Mutex::new(star_sim::World::new(1)));
+    let choices = [(Kind::Camera, SIM.to_string(), "Simulator".to_string()), (Kind::Focuser, id.to_string(), id.to_string())];
+    let mut e = Engine::start(&choices, Learned::default(), 1624.0, world, true, || {});
+    e.live.store(false, std::sync::atomic::Ordering::Relaxed);
+    let t = Instant::now();
+    let read = |e: &Engine| match e.state(Kind::Focuser) {
+        Some(State::Focuser { pos, max, moving, step_um }) => Some((pos, max, moving, step_um)),
+        _ => None,
+    };
+    while read(&e).is_none() {
+        if let Some(Err(x)) = e.device(Kind::Focuser).and_then(|d| d.status()) {
+            println!("not connected: {x}");
+            return false;
+        }
+        if t.elapsed() > Duration::from_secs(20) {
+            println!("no answer from {id:?}");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (start, max, moving, um) = read(&e).unwrap();
+    println!("connected in {:.1} s: position {start}, travel 0 to {max}, moving {moving}, step size {um:?} um", t.elapsed().as_secs_f32());
+    let Some(n) = steps else { return true };
+    let mut ok = true;
+    // do one job; print the positions passed on the way
+    let mut go = |by: i32, want: Option<i32>| {
+        let from = read(&e).map(|s| s.0);
+        println!("move by {by:+}");
+        let (id, t) = (e.ask(Job::Step(by)), Instant::now());
+        let (mut seen, mut ran) = (from, false);
+        let r = loop {
+            if let Some((p, _, m, _)) = read(&e) {
+                ran |= m;
+                if Some(p) != seen {
+                    println!("  {:5.2} s  {p}{}", t.elapsed().as_secs_f32(), if m { "  moving" } else { "" });
+                    seen = Some(p);
+                }
+            }
+            if let Some(r) = e.answer(id) {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        // the driver's own word, after a fresh look
+        std::thread::sleep(Duration::from_millis(1200));
+        let at = read(&e).map(|s| s.0);
+        let good = match want {
+            Some(w) => r.is_ok() && at.map(|a| (a - w).abs() <= 2).unwrap_or(false),
+            None => r.is_err() && at == from && !ran,
+        };
+        println!("  {} after {:.1} s: {r:?}, now at {at:?}", if good { "OK" } else { "NOT AS EXPECTED" }, t.elapsed().as_secs_f32());
+        ok &= good;
+        r.is_ok() || want.is_none()
+    };
+    if go(n, Some(start + n)) {
+        go(-n, Some(start));
+    }
+    go(max - start + 1000, None);
+    go(-start - 1000, None);
+    println!("{}", if ok { "PASS" } else { "FAIL" });
+    ok
 }
 
 /// `--probe-camera <name part>`: open a camera through its backend, list its

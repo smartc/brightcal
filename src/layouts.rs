@@ -174,7 +174,7 @@ fn turn_arrow(p: &egui::Painter, c: Pos2, r: f32, dir: f32, col: Color32) {
 /// Draw one mirror's screws, viewed from that mirror's end of the tube with
 /// the focuser at the top. Returns the height used.
 pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &DiagramStyle, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size * 0.76 + 30.0 + 44.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size * 0.76 + 30.0 + 56.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
     let vis = ui.visuals();
     let fg = vis.strong_text_color();
@@ -186,7 +186,7 @@ pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &Diagram
     match m {
         Mirror::Primary => {
             // mirror in its cell
-            p.circle_filled(c, tube_r * 0.72, Color32::from_gray(45));
+            p.circle_filled(c, tube_r * 0.72, crate::theme::grey(45));
             p.circle_stroke(c, tube_r * 0.72, Stroke::new(1.0, weak));
         }
         Mirror::Secondary => {
@@ -196,10 +196,10 @@ pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &Diagram
                 let d = Vec2::new(a.cos(), a.sin());
                 p.line_segment([c + d * tube_r * 0.30, c + d * tube_r], Stroke::new(1.5, weak));
             }
-            p.circle_filled(c, tube_r * 0.42, Color32::from_gray(55));
+            p.circle_filled(c, tube_r * 0.42, crate::theme::grey(55));
             p.circle_stroke(c, tube_r * 0.42, Stroke::new(1.0, weak));
             if layout.centre_bolt {
-                p.circle_filled(c, 5.0, Color32::from_gray(150));
+                p.circle_filled(c, 5.0, crate::theme::grey(150));
             }
         }
     }
@@ -216,25 +216,26 @@ pub fn draw(ui: &mut egui::Ui, m: Mirror, layout: &MirrorLayout, style: &Diagram
         let dir = Vec2::new(a.sin(), -a.cos());
         let pos = c + dir * screw_r;
         let hi = style.highlight == Some(i);
-        let col = if hi && !style.highlight_lock { crate::theme::highlight() } else { Color32::from_gray(200) };
+        let col = if hi && !style.highlight_lock { crate::theme::highlight() } else { crate::theme::grey(200) };
         p.circle_filled(pos, big, col);
-        p.circle_stroke(pos, big, Stroke::new(1.0, Color32::BLACK));
+        p.circle_stroke(pos, big, Stroke::new(1.0, crate::theme::grey(0)));
         if s.lock {
             let la = a + 0.30;
             let lp = c + Vec2::new(la.sin(), -la.cos()) * screw_r;
             let lit = (hi && style.highlight_lock) || style.all_locks;
-            let lcol = if lit { crate::theme::highlight() } else { Color32::from_gray(140) };
+            let lcol = if lit { crate::theme::highlight() } else { crate::theme::grey(140) };
             let lr = if style.all_locks { 6.5 } else { 4.5 };
             p.circle_filled(lp, lr, lcol);
-            p.circle_stroke(lp, lr, Stroke::new(1.0, Color32::BLACK));
+            p.circle_stroke(lp, lr, Stroke::new(1.0, crate::theme::grey(0)));
             if style.all_locks && style.turn_dir != 0.0 {
                 turn_arrow(&p, lp, lr + 8.0, style.turn_dir, crate::theme::highlight());
             }
         }
-        // label outside the screw
+        // label beside the screw, clear of the arrow around it
+        let clear = if hi && style.turn_dir != 0.0 { 1.0 } else { 0.0 };
         let lab_r = match m {
-            Mirror::Primary => screw_r - big - 12.0,
-            Mirror::Secondary => tube_r * 0.42 + 12.0,
+            Mirror::Primary => screw_r - big - 12.0 - 13.0 * clear,
+            Mirror::Secondary => tube_r * 0.42 + 12.0 + 8.0 * clear,
         };
         let lp = c + dir * lab_r;
         p.text(lp, egui::Align2::CENTER_CENTER, &s.label, FontId::proportional(if hi { 20.0 } else { 17.0 }), if hi { crate::theme::highlight() } else { fg });
