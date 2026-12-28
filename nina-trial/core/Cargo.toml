@@ -1,0 +1,23 @@
+[package]
+name = "brightcal-core"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "BrightCAL's star measuring, callable from a NINA plugin (trial)"
+
+[workspace]
+
+[lib]
+name = "brightcal_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "frames"
+path = "src/frames.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+strip = true
